@@ -258,6 +258,26 @@ pubip(){
     || curl -fsS --max-time 10 https://icanhazip.com 2>/dev/null
 }
 
+# 刷新 a.env 里缓存的 A 公网 IP（换 IP 后必须走一次，否则加节点/发链接/发落地命令
+# 都会继续用旧地址）。探测失败或值非法时保留旧值，不阻断调用方。
+# 结果放在 IP_CHANGED（1=已改写），函数本身恒返回 0，兼容 set -e。
+refresh_ip(){
+  IP_CHANGED=0
+  [ -f "$STATE/a.env" ] || return 0
+  local old cur
+  old=$(sed -n 's/^A_IP=//p' "$STATE/a.env" 2>/dev/null | head -1) || true
+  cur=$(pubip 2>/dev/null | tr -d '[:space:]') || true
+  [ -n "$cur" ] || return 0
+  case "$cur" in *[!A-Za-z0-9.:-]*) return 0 ;; esac
+  [ "$cur" = "$old" ] && return 0
+  sed -i "s|^A_IP=.*|A_IP=$cur|" "$STATE/a.env" || return 0
+  A_IP="$cur"
+  IP_CHANGED=1
+  warn "公网 IP 已变化：${old:-?} → $cur（已写回 $STATE/a.env）"
+  warn "已配好的落地机仍按旧 IP 记录，需要用新命令重跑：菜单 6 / --exit-cmd NAME"
+  return 0
+}
+
 # 建立独立 systemd 服务（不动官方 xray.service）
 write_unit(){
   local wg_after=""
@@ -1912,6 +1932,7 @@ show_links(){
   [ -f "$STATE/a.env" ] || { warn "本机不是 A 端，或尚未部署"; return 1; }
   # shellcheck disable=SC1090
   source "$STATE/a.env"
+  refresh_ip
   [ -n "$only" ] || echo "${BLD}--- 客户端分享链接 ---${RST}"
   local epath; epath=$(printf '%s' "$XPATH" | sed 's|/|%2F|g')
   local tr="${TRANSPORT:-xhttp}"
@@ -1974,6 +1995,7 @@ print_b_cmd(){
   local buuid="$1" name="${2:-}"
   # shellcheck disable=SC1090
   source "$STATE/a.env"
+  refresh_ip
   local token
   token=$(printf '%s|%s|%s|%s|%s' "$A_IP" "$REVERSE_PORT" "$buuid" "${VLESS_ENC:-none}" "${REVERSE_STYLE:-new}" | base64 -w0)
   echo
@@ -1989,6 +2011,7 @@ add_node(){
   [ -f "$STATE/a.env" ] || die "只能在 A 端加节点"
   # shellcheck disable=SC1090
   source "$STATE/a.env"
+  refresh_ip
   ensure_migrated
   cfg_lock
   local name="${1:-}"
@@ -4377,6 +4400,7 @@ menu(){
     echo " 14) 查看网页面板地址和密码"
     echo " 15) 屏蔽 SVCB/HTTPS DNS 记录（防 Fake-IP 直连与 QUIC 旁路）"
     echo " 16) 取消 SVCB/HTTPS 屏蔽"
+    echo " 17) 刷新本机公网 IP（换 IP 后重新生成落地机命令）"
     echo "  0) 退出"
     echo
     read -rp "选择: " ch
@@ -4397,6 +4421,7 @@ menu(){
       14) web_info ;;
       15) svcb_enable ;;
       16) svcb_disable ;;
+      17) refresh_ip; [ "${IP_CHANGED:-0}" = 1 ] || echo "IP 未变化" ;;
       0) exit 0 ;;
       *) warn "无效选择" ;;
     esac
@@ -4420,6 +4445,10 @@ case "${1:-}" in
   --del|--delete|--remove) del_node "${2:-}" ;;
   --list)     show_exits ;;
   --exit-cmd) show_exit_cmd "${2:-}" ;;
+  --refresh-ip)
+    refresh_ip
+    [ "${IP_CHANGED:-0}" = 1 ] || echo "IP 未变化（或本机不是 A 端 / 探测失败）"
+    ;;
   --link)     [ -n "${2:-}" ] || die "用法：--link NAME"; show_links "$2" ;;
   --migrate)  migrate_cfg ;;
   --enable-stats) enable_stats ;;
@@ -4432,5 +4461,5 @@ case "${1:-}" in
   --dns-status)  svcb_status ;;
   --version)  echo "att-tunnel v$VERSION" ;;
   "")         menu ;;
-  *)          die "未知参数: $1（可用：--server-a | --bridge TOKEN | --wg-bridge TOKEN | --check | --tune | --links | --list | --add NAME | --del NAME | --exit-cmd NAME | --link NAME | --migrate | --enable-stats | --upgrade | --web | --web-off | --web-info）" ;;
+  *)          die "未知参数: $1（可用：--server-a | --bridge TOKEN | --wg-bridge TOKEN | --check | --tune | --links | --list | --add NAME | --del NAME | --exit-cmd NAME | --refresh-ip | --link NAME | --migrate | --enable-stats | --upgrade | --web | --web-off | --web-info）" ;;
 esac
