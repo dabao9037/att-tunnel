@@ -278,6 +278,65 @@ refresh_ip(){
   return 0
 }
 
+# ── 节点对外地址（只影响链接/二维码，不进 xray）────────────────
+# /etc/att-tunnel/node-hosts.json: {"节点名": "1.2.3.4 或域名"}
+HOSTS_FILE="$STATE/node-hosts.json"
+
+node_hosts_tsv(){
+  [ -f "$HOSTS_FILE" ] || return 0
+  python3 - "$HOSTS_FILE" <<'PY'
+import json,sys
+try:
+    d=json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(0)
+for k,v in sorted(d.items()):
+    if isinstance(v,str) and v.strip():
+        print("%s\t%s" % (k, v.strip()))
+PY
+}
+
+# node_host_of NAME：返回该节点的对外地址；没有就回退 A_IP
+node_host_of(){
+  local n="$1" h
+  h=$(node_hosts_tsv 2>/dev/null | awk -F'\t' -v k="$n" '$1==k{print $2; exit}')
+  printf '%s' "${h:-$A_IP}"
+}
+
+set_node_host(){
+  local name="${1:-}" host="${2:-}"
+  [ -n "$name" ] || die "用法：--set-node-host NAME [HOST]（HOST 留空则清除）"
+  list_nodes 2>/dev/null | grep -qxF "$name" || die "节点 $name 不存在"
+  python3 - "$HOSTS_FILE" "$name" "$host" <<'PY' || die "写入失败"
+import ipaddress,json,os,re,sys,tempfile
+path,name,host=sys.argv[1],sys.argv[2],sys.argv[3].strip()
+try:
+    d=json.load(open(path))
+except Exception:
+    d={}
+if not isinstance(d,dict):
+    d={}
+if host:
+    clean=host.strip("[]").split("%",1)[0]
+    ok=False
+    try:
+        ipaddress.ip_address(clean); ok=True
+    except ValueError:
+        ok=bool(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", clean)) and "." in clean and len(clean)<=253
+    if not ok:
+        sys.exit("对外 IP 必须是 IP 或域名")
+    d[name]=clean
+else:
+    d.pop(name,None)
+fd,tmp=tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".node-hosts.")
+with os.fdopen(fd,"w") as f:
+    json.dump(d,f,ensure_ascii=False,indent=1,sort_keys=True)
+os.chmod(tmp,0o600)
+os.replace(tmp,path)
+print("已设置 %s 的对外地址：%s" % (name, clean if host else "(默认 A_IP)"))
+PY
+}
+
 # 建立独立 systemd 服务（不动官方 xray.service）
 write_unit(){
   local wg_after=""
@@ -1940,6 +1999,8 @@ show_links(){
   local rows; rows=$(list_exits 2>/dev/null || true)
   local n uuid fl qs np ns
   # flow 由每个用户自己的配置决定，不能一刀切；端口 / 伪装域名按节点所在入站（user-in 或 user-in-<端口>）
+  local -A NHOST=()
+  while IFS=$'\t' read -r hn hh; do [ -n "$hn" ] && NHOST["$hn"]="$hh"; done < <(node_hosts_tsv 2>/dev/null || true)
   while read -r n uuid fl np ns; do
     [ -z "$n" ] && continue
     [ "$fl" = "-" ] && fl=""
@@ -1959,7 +2020,8 @@ show_links(){
     else
       case "$ptag" in wgx-*) tip="  出口：${CYN}$ptag${RST}（WireGuard）" ;; *) tip="  出口：${CYN}$ptag${RST}" ;; esac
     fi
-    local link="vless://$uuid@$A_IP:${np:-$uport}?encryption=none&security=reality&$qs&sni=${ns:-$SNI}&fp=chrome&pbk=$REALITY_PUB&sid=$SHORT_ID#$n"
+    local nhost="${NHOST[$n]:-$A_IP}"
+    local link="vless://$uuid@$nhost:${np:-$uport}?encryption=none&security=reality&$qs&sni=${ns:-$SNI}&fp=chrome&pbk=$REALITY_PUB&sid=$SHORT_ID#$n"
     # --link NAME：只输出这一条链接（给面板用）
     if [ -n "${only:-}" ]; then echo "$link"; found=1; continue; fi
     echo
@@ -2944,6 +3006,16 @@ def tunnel_count(port):
     return n
 
 
+def load_node_hosts():
+    """每节点对外地址（只用于链接/二维码，不改 xray）。"""
+    try:
+        with open(os.environ.get('ATT_HOSTS_FILE', '/etc/att-tunnel/node-hosts.json')) as f:
+            d = json.load(f)
+        return {k: v.strip() for k, v in d.items() if isinstance(v, str) and v.strip()}
+    except Exception:
+        return {}
+
+
 def status_json():
     try:
         c = read_cfg()
@@ -2954,10 +3026,12 @@ def status_json():
     t = now()
     out = []
     with lock:
+        hosts = load_node_hosts()
         for n in c['nodes']:
             r = node_rec(n['name'])
             online = bool(r['probe_ok'] and t - r['probe_ts'] <= PROBE_EVERY + 2 * POLL + 60)
             out.append({'name': n['name'], 'port': n['port'], 'sni': n['sni'], 'exit': n['exit'],
+                        'host': hosts.get(n['name'], ''),
                         'kind': n['kind'], 'shared': n['shared'], 'online': online, 'ip': r['ip'], 'ip_ts': r['ip_ts'],
                         'probe_ts': r['probe_ts'], 'probe_err': r['probe_err'],
                         'up': r['up'], 'down': r['down'], 'total': r['up'] + r['down'],
@@ -3538,6 +3612,7 @@ const mx=Math.max(1,...d.nodes.map(n=>n.total));
 $("list").innerHTML=d.nodes.map(n=>{const st=n.online?'<span class="pill on">在线</span>':(n.probe_ts?'<span class="pill off">离线</span>':'<span class="pill w">待探测</span>');
 return`<section class="card node"><h2><span>${esc(n.name)}</span>${st}</h2><dl class="kv">
 <dt>出口 IP</dt><dd class="mono">${esc(n.ip||"—")}</dd><dt>最后探测</dt><dd>${ago(n.probe_ts)}${n.ip_ts&&!n.online?" · 上次在线 "+ago(n.ip_ts):""}</dd>
+<dt>对外地址</dt><dd class="mono">${esc(n.host||d.a_ip||"—")}${n.host?' <span class="pill w">仅显示</span>':""}</dd>
 <dt>入口</dt><dd>${esc(n.port)} · ${esc(n.sni)}</dd><dt>出口绑定</dt><dd>${esc(n.exit||"未绑定")}${n.exit?(n.kind=="wg"?" · WireGuard":" · VLESS 反向"):""}${n.shared?" ⚠ 共用":""}</dd></dl>
 ${(!n.online&&n.probe_err)?`<div class="err" style="font-size:13px">${esc(n.probe_err)}</div>`:""}
 ${n.ssh&&!n.ssh.done?`<div style="margin-top:8px"><div class="barw"><div class="bar" style="width:${n.ssh.pct||3}%"></div></div><div class="mut" style="font-size:12px"><span class="spin"></span>SSH 装出口机 · ${esc(n.ssh.state)} · ${n.ssh.elapsed}s</div></div>`:""}
@@ -3546,6 +3621,7 @@ ${n.ssh&&n.ssh.done&&n.ssh.rc!==0?`<div class="err" style="font-size:13px">SSH �
 <div class="barw" title="占全部节点最大值的比例"><div class="bar" style="width:${(n.total/mx*100).toFixed(1)}%"></div></div>
 <div class="mut" style="font-size:12px">合计 ${fb(n.total)} · 自 ${ago(n.since)}</div>${spark(n.hist)}
 <div class="nact">${d.manage?`<button class="btn s" data-a="link" data-n="${esc(n.name)}" type="button">查看链接 / 出口命令</button>`:""}
+<button class="btn s" data-a="host" data-n="${esc(n.name)}" type="button">改对外地址</button>
 <button class="btn s" data-a="probe" data-n="${esc(n.name)}" type="button">探测</button>
 <button class="btn s" data-a="reset" data-n="${esc(n.name)}" type="button">清零</button>
 ${d.manage?`<button class="btn s d" data-a="del" data-n="${esc(n.name)}" type="button">删除</button>`:""}</div></section>`}).join("")||'<div class="card empty mut">还没有节点</div>';
@@ -3603,6 +3679,10 @@ async function pollSsh(job,quiet){
 document.querySelectorAll("[data-close]").forEach(b=>b.onclick=()=>b.closest("dialog").close());
 $("list").addEventListener("click",async e=>{const b=e.target.closest("button[data-a]");if(!b)return;const a=b.dataset.a,n=b.dataset.n;
 try{if(a=="link"){if(!confirm("显示节点 "+n+" 的分享链接和出口机命令？\\n含密钥，注意身边没人看屏幕。"))return;b.disabled=true;showRes(await post("/api/link",{node:n}),"节点 "+n)}
+else if(a=="host"){const cur=((D.nodes||[]).find(x=>x.name===n)||{}).host||"";
+const v=prompt("节点 "+n+" 的对外 IP / 域名\n只改链接、二维码和订阅显示的地址，隧道和实际出口不变；留空恢复默认。",cur);
+if(v===null)return;b.disabled=true;await post("/api/node-host",{node:n,host:v.trim()});
+toast(v.trim()?"对外地址已改为 "+v.trim():"已恢复默认地址","ok");load()}
 else if(a=="probe"){b.disabled=true;b.textContent="探测中…";await post("/api/probe",{node:n});toast("已探测 "+n,"ok");load()}
 else if(a=="reset"){if(!confirm("把节点 "+n+" 的累计流量清零？"))return;await post("/api/reset",{node:n});toast("已清零","ok");load()}
 else if(a=="del"){$("delN").textContent=n;$("delIn").value="";$("delGo").disabled=true;$("fDel").dataset.n=n;$("dDel").showModal();$("delIn").focus()}}
@@ -3818,6 +3898,8 @@ class H(http.server.BaseHTTPRequestHandler):
                                     'output': '\n'.join(j.get('log') or [])})
         if r in ('/api/link', '/api/add', '/api/del') and not os.path.isfile(SCRIPT):
             return self.jsend(501, {'error': '面板未开启节点管理：请在 A 机重跑一次 --web'})
+        if r == '/api/node-host':
+            return self.do_node_host(f)
         if r == '/api/link':
             try:
                 res = dict(node_link(n), ok=True)
@@ -3844,6 +3926,16 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.jsend(500, {'error': '脚本返回 %d（配置未改动或已回滚）' % rc, 'output': out})
             return self.jsend(200, {'ok': True, 'output': out})
         return self.send(404, 'Not Found', 'text/plain')
+
+    def do_node_host(self, f):
+        name = (f.get('node') or '').strip()
+        host = (f.get('host') or '').strip()
+        if name not in node_names():
+            return self.jsend(404, {'error': '节点不存在'})
+        rc, out = run_script(['--set-node-host', name, host], timeout=20)
+        if rc != 0:
+            return self.jsend(400, {'error': '设置失败', 'output': out})
+        return self.jsend(200, {'ok': True, 'node': name, 'host': host})
 
     def do_add(self, f):
         name, port, sni = f.get('name', '').strip(), f.get('port', '').strip(), f.get('sni', '').strip()
@@ -4445,6 +4537,7 @@ case "${1:-}" in
   --del|--delete|--remove) del_node "${2:-}" ;;
   --list)     show_exits ;;
   --exit-cmd) show_exit_cmd "${2:-}" ;;
+  --set-node-host) need_root; set_node_host "${2:-}" "${3:-}" ;;
   --refresh-ip)
     refresh_ip
     [ "${IP_CHANGED:-0}" = 1 ] || echo "IP 未变化（或本机不是 A 端 / 探测失败）"
@@ -4461,5 +4554,5 @@ case "${1:-}" in
   --dns-status)  svcb_status ;;
   --version)  echo "att-tunnel v$VERSION" ;;
   "")         menu ;;
-  *)          die "未知参数: $1（可用：--server-a | --bridge TOKEN | --wg-bridge TOKEN | --check | --tune | --links | --list | --add NAME | --del NAME | --exit-cmd NAME | --refresh-ip | --link NAME | --migrate | --enable-stats | --upgrade | --web | --web-off | --web-info）" ;;
+  *)          die "未知参数: $1（可用：--server-a | --bridge TOKEN | --wg-bridge TOKEN | --check | --tune | --links | --list | --add NAME | --del NAME | --exit-cmd NAME | --refresh-ip | --set-node-host NAME [HOST] | --link NAME | --migrate | --enable-stats | --upgrade | --web | --web-off | --web-info）" ;;
 esac
