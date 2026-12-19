@@ -6,7 +6,7 @@ set -Eeuo pipefail
 # 下面统一用 sed -n / awk NR 代替 head；再加个 ERR 提示，万一意外退出至少知道是哪一行。
 trap 'rc=$?; echo "[X] 脚本在第 $LINENO 行意外退出 (rc=$rc)" >&2' ERR
 
-VERSION="2.5.8"
+VERSION="2.5.9"
 XRAY_BIN="/usr/local/bin/xray"
 # 独立配置 + 独立 systemd 服务，不碰机器上已有的 xray / 3x-ui / NodeLite
 CFG_DIR="/usr/local/etc/att-tunnel"
@@ -3680,7 +3680,7 @@ document.querySelectorAll("[data-close]").forEach(b=>b.onclick=()=>b.closest("di
 $("list").addEventListener("click",async e=>{const b=e.target.closest("button[data-a]");if(!b)return;const a=b.dataset.a,n=b.dataset.n;
 try{if(a=="link"){if(!confirm("显示节点 "+n+" 的分享链接和出口机命令？\\n含密钥，注意身边没人看屏幕。"))return;b.disabled=true;showRes(await post("/api/link",{node:n}),"节点 "+n)}
 else if(a=="host"){const cur=((D.nodes||[]).find(x=>x.name===n)||{}).host||"";
-const v=prompt("节点 "+n+" 的对外 IP / 域名\n只改链接、二维码和订阅显示的地址，隧道和实际出口不变；留空恢复默认。",cur);
+const v=prompt("节点 "+n+" 的对外 IP / 域名\\n只改链接、二维码和订阅显示的地址，隧道和实际出口不变；留空恢复默认。",cur);
 if(v===null)return;b.disabled=true;await post("/api/node-host",{node:n,host:v.trim()});
 toast(v.trim()?"对外地址已改为 "+v.trim():"已恢复默认地址","ok");load()}
 else if(a=="probe"){b.disabled=true;b.textContent="探测中…";await post("/api/probe",{node:n});toast("已探测 "+n,"ok");load()}
