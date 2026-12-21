@@ -1063,7 +1063,7 @@ WG_CONF="/etc/wireguard/$WG_IF.conf"
 WG_STATE="$STATE/wg.json"
 WG_DROPIN="/etc/systemd/system/$SVC.service.d/10-att-wg.conf"
 
-# Tsubasa 出口：和 WG 一样是落地机主动拨入 A（UDP），但传输由 tsubasa 负责（FEC/多路径/重排/避丢包长度）。
+# Tsubasa 出口：和 WG 一样是落地机主动拨入 A（UDP），但传输由 tsubasa 负责（FEC/重排/避丢包长度；多路径当前未启用）。
 # 状态 $STATE/tsubasa.json；A 端是 tsubasa-tun server（TUN 接口 att-tun，网段默认 10.99.0.1/24，
 # 每节点一个口令 + 隧道 IP 放 peers 文件）；B 端是 tsubasa-tun client + 只听在隧道 IP 上的 Xray。
 # 开源版 tsubasa 采用 PolyForm Noncommercial 许可：仅限非商业用途，商用需要作者授权。
@@ -1076,6 +1076,7 @@ TSB_CLIENT_CONF="$STATE/tsubasa-client.toml"
 TSB_BIN="/usr/local/bin/tsubasa-tun"
 TSB_VER="${ATT_TSB_VER:-300.07}"
 TSB_DROPIN="/etc/systemd/system/$SVC.service.d/10-att-tsubasa.conf"
+TSB_PING="att-tsubasa-ping"
 
 wg_tools(){
   command -v wg >/dev/null && command -v wg-quick >/dev/null && return 0
@@ -1122,9 +1123,11 @@ f=os.environ['ATT_WG_STATE']; a=sys.argv[1:]; act=a[0]; E=os.environ.get
 def load():
     with open(f) as h: return json.load(h)
 def save(d):
-    tmp=f+'.tmp'
+    tmp='%s.tmp.%d'%(f,os.getpid())
     fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
-    with os.fdopen(fd,'w') as h: json.dump(d,h,indent=1)
+    with os.fdopen(fd,'w') as h:
+        json.dump(d,h,indent=1)
+        h.flush(); os.fsync(h.fileno())
     os.replace(tmp,f)
 if act=='init':
     save({'port':int(a[1]),'net':a[2],'mtu':int(a[3]) if len(a)>3 else 1420,
@@ -1132,6 +1135,7 @@ if act=='init':
 elif act=='alloc':
     # 给 NAME 挑隧道 IP；不在保留列表里的残留 peer（加节点中途失败留下的）不占位
     d=load(); name=a[1]; keep=set(a[2:])
+    if {n for n in d['peers'] if n!=name} and not keep: sys.exit('EMPTYKEEP')
     used={p['ip'] for n,p in d['peers'].items() if n in keep and n!=name}
     for i in range(2,255):
         ip='%s.%d'%(d['net'],i)
@@ -1141,6 +1145,7 @@ elif act=='alloc':
         sys.exit('FULL')
 elif act=='put':
     d=load(); name,ip=a[1],a[2]; keep=set(a[3:])|{name}
+    if {n for n in d['peers'] if n!=name} and len(keep) <= 1: sys.exit('EMPTYKEEP')
     d['peers']={n:p for n,p in d['peers'].items() if n in keep}
     d['peers'][name]={'ip':ip,'xport':int(E('WGP_XPORT')),'priv':E('WGP_PRIV'),'pub':E('WGP_PUB'),
                       'psk':E('WGP_PSK'),'uuid':E('WGP_UUID')}
@@ -1237,7 +1242,7 @@ wg_b_off(){
 }
 
 # ================= Tsubasa 出口（可选，加节点时逐个选） =================
-# 和 WireGuard 一样是「落地机主动拨入 A」的隧道（UDP），传输换成 tsubasa（自带 FEC、多路径、重排序、
+# 和 WireGuard 一样是「落地机主动拨入 A」的隧道（UDP），传输换成 tsubasa（自带 FEC、重排序、多路径（当前未启用）、
 # 避开固定长度的丢包）。A 端一个 tsubasa-tun server 共用 TUN 接口 att-tun（默认 10.99.0.1/24），
 # 每节点一个口令 + 隧道 IP（写 peers 文件，严格 1:1）；B 端 tsubasa-tun client 拨向 A 并拿到自己的隧道 IP，
 # B 的 Xray 只监听在隧道 IP 上；A 的 Xray：user:[节点] -> outbound tsb-<节点>（VLESS 到 B 的隧道 IP）。
@@ -1289,14 +1294,17 @@ f=os.environ['ATT_TSB_STATE']; a=sys.argv[1:]; act=a[0]; E=os.environ.get
 def load():
     with open(f) as h: return json.load(h)
 def save(d):
-    tmp=f+'.tmp'
+    tmp='%s.tmp.%d'%(f,os.getpid())
     fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
-    with os.fdopen(fd,'w') as h: json.dump(d,h,indent=1)
+    with os.fdopen(fd,'w') as h:
+        json.dump(d,h,indent=1)
+        h.flush(); os.fsync(h.fileno())
     os.replace(tmp,f)
 if act=='init':
     save({'port':int(a[1]),'net':a[2],'tun_mtu':int(a[3]),'nodes':{}})
 elif act=='alloc':
     d=load(); name=a[1]; keep=set(a[2:])
+    if {n for n in d['nodes'] if n!=name} and not keep: sys.exit('EMPTYKEEP')
     used={p['ip'] for n,p in d['nodes'].items() if n in keep and n!=name}
     if len(used) >= 64: sys.exit('FULL')
     for i in range(2,66):
@@ -1305,6 +1313,7 @@ elif act=='alloc':
     else: sys.exit('FULL')
 elif act=='put':
     d=load(); name,ip=a[1],a[2]; keep=set(a[3:])|{name}
+    if {n for n in d['nodes'] if n!=name} and len(keep) <= 1: sys.exit('EMPTYKEEP')
     if len(keep) > 64: sys.exit('TOOMANY')
     d['nodes']={n:p for n,p in d['nodes'].items() if n in keep}
     d['nodes'][name]={'ip':ip,'xport':int(E('TSBP_XPORT')),'password':E('TSBP_PASS'),'uuid':E('TSBP_UUID')}
@@ -1336,9 +1345,11 @@ elif act=='write':
     for n,nd in sorted(d['nodes'].items()):
         p+=['[%s]'%n, 'password = "%s"'%nd['password'], 'ips = ["%s"]'%nd['ip'], '']
     for path,lines in ((conf,s),(peers,p)):
-        tmp=path+'.tmp'
+        tmp='%s.tmp.%d'%(path,os.getpid())
         fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
-        with os.fdopen(fd,'w') as h: h.write('\n'.join(lines)+'\n')
+        with os.fdopen(fd,'w') as h:
+            h.write('\n'.join(lines)+'\n')
+            h.flush(); os.fsync(h.fileno())
         os.replace(tmp,path)
 else:
     sys.exit('bad action')
@@ -1357,6 +1368,11 @@ tsubasa_apply(){
     return 0
   fi
   ATT_TSB_CONF="$TSB_CONF" ATT_TSB_PEERS="$TSB_PEERS" ATT_TSB_IF="$TSB_IF" tsubasa_state write || die "生成 Tsubasa 配置失败"
+  local tport tnet cap=""
+  tport=$(tsubasa_state get port)
+  tnet=$(tsubasa_state get net)
+  # 选了 <1024 的 UDP 端口时，单位需要 CAP_NET_BIND_SERVICE（系统 ip_unprivileged_port_start=1024 时）
+  [ "$tport" -lt 1024 ] && cap=" CAP_NET_BIND_SERVICE"
   cat > "/etc/systemd/system/$TSB_SVC.service" <<UNIT
 [Unit]
 Description=att-tunnel Tsubasa TUN (server)
@@ -1371,8 +1387,8 @@ RestartSec=5s
 KillSignal=SIGTERM
 TimeoutStopSec=20s
 LimitNOFILE=1048576
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW$cap
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW$cap
 DeviceAllow=/dev/net/tun rw
 NoNewPrivileges=yes
 ProtectHome=yes
@@ -1386,14 +1402,27 @@ UNIT
     journalctl -u "$TSB_SVC" -n 20 --no-pager 2>&1 | tail -12
     die "Tsubasa 服务（$TSB_SVC）起不来"
   }
-  sleep 1
-  ip link show "$TSB_IF" >/dev/null 2>&1 || warn "Tsubasa 的 TUN 接口 $TSB_IF 还没出现，稍等几秒再看"
-  # 从隧道进来的包只放回包（ESTABLISHED/RELATED）：B 不能借 att-tun 访问 A 上的本地服务。
-  # B 的"注册包"由 tsubasa-tun 在用户态学习，不需要在内核侧放行。
+  # 等真正就绪：服务 active 且 att-tun 上出现 ${tnet}.1（Argon2id 派生 + 建接口要几秒）
+  local i_up=0 i
+  # 64 个 peers 的 Argon2id 派生在本机实测约 4 秒；慢机器/节点多时可能更久，给足 60 秒
+  for i in $(seq 1 120); do
+    if systemctl is-active --quiet "$TSB_SVC" && ip -4 addr show dev "$TSB_IF" 2>/dev/null | grep -q "inet ${tnet}.1/"; then
+      i_up=1; break
+    fi
+    sleep 0.5
+  done
+  if [ "$i_up" != 1 ]; then
+    journalctl -u "$TSB_SVC" -n 20 --no-pager 2>&1 | tail -12
+    die "Tsubasa 服务没起来，或 TUN 地址 ${tnet}.1 没出现"
+  fi
+  # 从隧道进来的包只放回包（ESTABLISHED/RELATED），另放行：到 ${tnet}.1 的 UDP/9 注册包与 ICMP echo（B 的健康探测）。
+  # 其余全 DROP：B 不能借 att-tun 访问 A 上的本地服务。
   if command -v iptables >/dev/null 2>&1; then
     iptables -N ATT_TSB_IN 2>/dev/null || true
     iptables -F ATT_TSB_IN 2>/dev/null || true
     if iptables -A ATT_TSB_IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; then
+      iptables -A ATT_TSB_IN -p udp --dport 9 -d "${tnet}.1" -j ACCEPT 2>/dev/null || true
+      iptables -A ATT_TSB_IN -p icmp --icmp-type echo-request -d "${tnet}.1" -j ACCEPT 2>/dev/null || true
       iptables -A ATT_TSB_IN -j DROP 2>/dev/null || true
       iptables -C INPUT -i "$TSB_IF" -j ATT_TSB_IN 2>/dev/null \
         || iptables -I INPUT 1 -i "$TSB_IF" -j ATT_TSB_IN 2>/dev/null || true
@@ -1421,7 +1450,7 @@ tsubasa_server_ensure(){
     tsubasa_state init "$port" "$net" "$mtu"
     ok "Tsubasa 已初始化：UDP $port，隧道网段 $net.0/24"
   fi
-  tsubasa_apply
+  # 这里不 apply：由 add_node 在节点写入状态后统一 apply 一次（首次添加/已有点都只重启一次）
   open_fw "$(tsubasa_state get port)" udp || true
 }
 
@@ -1453,8 +1482,8 @@ tsubasa_b_off(){
     rm -f "$TSB_CLIENT_CONF"
     ok "已停用本机原来的 Tsubasa 出口"
   fi
-  systemctl disable --now att-tsubasa-ping.timer >/dev/null 2>&1 || true
-  rm -f /etc/systemd/system/att-tsubasa-ping.timer /etc/systemd/system/att-tsubasa-ping.service
+  systemctl disable --now "$TSB_PING" >/dev/null 2>&1 || true
+  rm -f "/etc/systemd/system/$TSB_PING.service" "/etc/systemd/system/$TSB_PING.timer" "$STATE/tsubasa-register.py"
   rm -f "$TSB_DROPIN"
 }
 
@@ -1704,16 +1733,18 @@ deploy_b(){
 
   local dec aip rport buuid enc tstyle
   dec=$(echo "$token" | base64 -d 2>/dev/null) || die "token 解析失败"
-  # WireGuard 出口的 token（菜单 2 粘贴时自动识别）
-  case "$dec" in wg1\|*) deploy_wg_b "$token"; return ;; esac
-  IFS='|' read -r aip rport buuid enc tstyle <<<"$dec"
+  # 按 token 前缀分流：WG / Tsubasa 直接交给各自的部署函数（它们在停旧服务前先做完全部校验）
+  case "${dec%%|*}" in
+    wg1|wg2) deploy_wg_b "$token"; return ;;
+    tsb1)    deploy_tsubasa_b "$token"; return ;;
+  esac
+  IFS='|' read -r aip rport buuid enc tstyle _extra <<<"$dec"
   [ -n "$aip" ] && [ -n "$rport" ] && [ -n "$buuid" ] && [ -n "$enc" ] || die "token 内容不完整"
+  [[ "$rport" =~ ^[0-9]{1,5}$ ]] && [ "$rport" -ge 1 ] && [ "$rport" -le 65535 ] || die "token 里的端口不对：$rport"
+  [[ "$aip" =~ ^[A-Za-z0-9.:-]{2,253}$ ]] || die "token 里的地址不对：$aip"
+  [[ "$buuid" =~ ^[0-9a-fA-F-]{36}$ ]] || die "token 里的 uuid 不对"
 
   install_deps; install_xray
-  # 这台落地机之前若是 WireGuard / Tsubasa 出口，先停掉它自己的那套
-  wg_b_off
-  tsubasa_b_off
-
   # A/B 两端都强制同一个 $XRAY_VER，语法必然一致。若 token 带的 style 不一致，
   # 说明 A 端是用旧版本部署的，必须让 A 也重跑一次，否则握手会失败
   # （客户端报 unknown version: 72）。
@@ -1721,6 +1752,10 @@ deploy_b(){
     warn "A 端 reverse 语法是 $tstyle，本机是 $REVERSE_STYLE —— 两端 Xray 版本不一致"
     die "请在 A 端用同一版脚本重跑菜单 1，拿到新 token 再回来"
   fi
+
+  # 所有校验都过了，才停掉这台机器原来的出口（WireGuard / Tsubasa）
+  wg_b_off
+  tsubasa_b_off
 
   info "将主动拨向 A: $aip:$rport（reverse 语法 $REVERSE_STYLE）"
 
@@ -1856,9 +1891,9 @@ deploy_wg_b(){
   local token="${1:-}"
   [ -n "$token" ] || die "缺少 token，请用 A 端输出的完整命令"
   [ -f "$STATE/a.env" ] && die "本机是 A 端（入口机），不能同时当落地机"
-  local dec ver aip wport apub bpriv psk bip ain xport uuid wg_mtu wg_keepalive
+  local dec ver aip wport apub bpriv psk bip ain xport uuid wg_mtu wg_keepalive _extra
   dec=$(printf '%s' "$token" | base64 -d 2>/dev/null) || die "token 解析失败"
-  IFS='|' read -r ver aip wport apub bpriv psk bip ain xport uuid wg_mtu wg_keepalive <<<"$dec"
+  IFS='|' read -r ver aip wport apub bpriv psk bip ain xport uuid wg_mtu wg_keepalive _extra <<<"$dec"
   [ "$ver" = wg1 ] || [ "$ver" = wg2 ] || die "这不是 WireGuard 出口的 token（VLESS 反向用 --bridge）"
   wg_mtu="${wg_mtu:-1420}"; wg_keepalive="${wg_keepalive:-15}"
   [[ "$wg_mtu" =~ ^[0-9]{4}$ ]] && [ "$wg_mtu" -ge 1280 ] && [ "$wg_mtu" -le 1420 ] \
@@ -1870,15 +1905,23 @@ deploy_wg_b(){
     && [[ "$apub" =~ $k ]] && [[ "$bpriv" =~ $k ]] && [[ "$psk" =~ $k ]] \
     && [[ "$bip" =~ $i4 ]] && [[ "$ain" =~ $i4 ]] && [[ "$uuid" =~ ^[0-9a-fA-F-]{36}$ ]] \
     || die "token 内容不完整或格式不对"
+  [ "$wport" -ge 1 ] && [ "$wport" -le 65535 ] || die "token 里的 A 端口越界：$wport"
+  [ "$xport" -ge 1 ] && [ "$xport" -le 65535 ] || die "token 里的出口端口越界：$xport"
+  local o1 o2 o3 o4
+  IFS=. read -r o1 o2 o3 o4 <<<"$bip"
+  if [ "${o1:-999}" -gt 255 ] 2>/dev/null || [ "${o2:-999}" -gt 255 ] 2>/dev/null \
+     || [ "${o3:-999}" -gt 255 ] 2>/dev/null || [ "${o4:-0}" -lt 2 ] 2>/dev/null || [ "${o4:-999}" -gt 254 ] 2>/dev/null; then
+    die "token 里的隧道 IP 不合法：$bip"
+  fi
 
   install_deps; install_xray; wg_require
-  tsubasa_b_off
-  info "将用 WireGuard 主动拨向 A: $aip:$wport/udp（本机隧道 IP $bip）"
-
   mkdir -p /etc/wireguard; chmod 700 /etc/wireguard
   if [ -f "$WG_CONF" ] && ! grep -q '^# att-tunnel' "$WG_CONF"; then
     die "$WG_CONF 已存在且不是 att-tunnel 生成的，没动它"
   fi
+  # 校验都过了才停这台机器原来的 Tsubasa 出口
+  tsubasa_b_off
+  info "将用 WireGuard 主动拨向 A: $aip:$wport/udp（本机隧道 IP $bip）"
   local ep="$aip"; [[ "$aip" == *:* ]] && ep="[$aip]"
   local wtmp; wtmp=$(mktemp)
   cat > "$wtmp" <<EOF
@@ -1976,9 +2019,9 @@ deploy_tsubasa_b(){
   local token="${1:-}"
   [ -n "$token" ] || die "缺少 token，请用 A 端输出的完整命令"
   [ -f "$STATE/a.env" ] && die "本机是 A 端（入口机），不能同时当落地机"
-  local dec ver aip wport bip xport uuid bpass bmtu
+  local dec ver aip wport bip xport uuid bpass bmtu _extra
   dec=$(printf '%s' "$token" | base64 -d 2>/dev/null) || die "token 解析失败"
-  IFS='|' read -r ver aip wport bip xport uuid bpass bmtu <<<"$dec"
+  IFS='|' read -r ver aip wport bip xport uuid bpass bmtu _extra <<<"$dec"
   [ "$ver" = tsb1 ] || die "这不是 Tsubasa 出口的 token（VLESS 反向用 --bridge，WireGuard 用 --wg-bridge）"
   bmtu="${bmtu:-1380}"
   [[ "$aip" =~ ^[A-Za-z0-9.:-]{2,253}$ ]] && [[ "$wport" =~ ^[0-9]{1,5}$ ]] && [[ "$xport" =~ ^[0-9]{1,5}$ ]] \
@@ -1986,6 +2029,16 @@ deploy_tsubasa_b(){
     && [[ "$bpass" =~ ^[0-9a-fA-F]{16,64}$ ]] \
     && [[ "$bmtu" =~ ^[0-9]{4}$ ]] && [ "$bmtu" -ge 1280 ] && [ "$bmtu" -le 1420 ] \
     || die "token 内容不完整或格式不对"
+  [ "$wport" -ge 1 ] && [ "$wport" -le 65535 ] || die "token 里的 A 端口越界：$wport"
+  [ "$xport" -ge 1 ] && [ "$xport" -le 65535 ] || die "token 里的出口端口越界：$xport"
+  local o1 o2 o3 o4
+  IFS=. read -r o1 o2 o3 o4 <<<"$bip"
+  if [ "${o1:-999}" -gt 255 ] 2>/dev/null || [ "${o2:-999}" -gt 255 ] 2>/dev/null      || [ "${o3:-999}" -gt 255 ] 2>/dev/null || [ "${o4:-0}" -lt 2 ] 2>/dev/null || [ "${o4:-999}" -gt 254 ] 2>/dev/null; then
+    die "token 里的隧道 IP 不合法：$bip"
+  fi
+  local atun="${bip%.*}.1"
+  local py; py=$(command -v python3 || true)
+  [ -n "$py" ] || die "找不到 python3（注册服务需要）"
 
   install_deps; install_xray; tsubasa_install
   info "Tsubasa 将主动拨向 A: $aip:$wport/udp（本机隧道 IP $bip/24）"
@@ -2034,9 +2087,9 @@ UNIT
     die "Tsubasa 客户端（$TSB_SVC）起不来"
   }
   local i ready=0
-  for i in $(seq 1 12); do
+  for i in $(seq 1 40); do
     ip addr show dev "$TSB_IF" 2>/dev/null | grep -q "inet $bip/" && { ready=1; break; }
-    sleep 1
+    sleep 0.5
   done
   [ "$ready" = 1 ] || warn "TUN 接口 $TSB_IF 上还没看到 $bip，继续安装，稍等会自动起来"
 
@@ -2090,41 +2143,65 @@ EOF
 
   # Tsubasa 的 server 在 multi 模式下靠客户端先发包来学习「隧道 IP → 会话」的对应关系
   # （它只保证回包方向）；att-tunnel 的流量是 A → B，所以 B 要定期往 A 的隧道地址发一个小包，
-  # 把自己的隧道 IP 注册上去。每 10 秒一次足够（会话重连后最多 10 秒恢复）。
-  local atun="${bip%.*}.1"
-  cat > /etc/systemd/system/att-tsubasa-ping.service <<EOF
+  # 把自己的隧道 IP 注册上去。做成常驻小进程：绑定本机隧道 IP 作源地址，每 4 秒发一次 UDP/9；
+  # att-tun 不存在时 bind 失败就跳过（不会从物理网卡发出去）。
+  cat > "$STATE/tsubasa-register.py" <<'PY'
+#!/usr/bin/env python3
+# att-tunnel: 让 Tsubasa multi server 记住本机隧道 IP（它只从客户端先发出的包里学习）
+import socket, sys, time
+src, dst = sys.argv[1], sys.argv[2]
+while True:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind((src, 0))
+        s.sendto(b".", (dst, 9))
+    except OSError:
+        pass
+    finally:
+        s.close()
+    time.sleep(4)
+PY
+  chmod 755 "$STATE/tsubasa-register.py"
+  rm -f "/etc/systemd/system/$TSB_PING.timer"
+  cat > "/etc/systemd/system/$TSB_PING.service" <<EOF
 [Unit]
 Description=att-tunnel Tsubasa client register ($bip -> $atun)
 After=$TSB_SVC.service
-BindsTo=$TSB_SVC.service
 
 [Service]
-Type=oneshot
-ExecStart=/bin/bash -c 'echo -n . > /dev/udp/$atun/9'
-EOF
-  cat > /etc/systemd/system/att-tsubasa-ping.timer <<EOF
-[Unit]
-Description=att-tunnel Tsubasa client register timer
-
-[Timer]
-OnBootSec=3
-OnUnitActiveSec=10
-AccuracySec=2
+Type=simple
+ExecStart=$py $STATE/tsubasa-register.py $bip $atun
+Restart=always
+RestartSec=2
 
 [Install]
-WantedBy=timers.target
+WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable --now att-tsubasa-ping.timer >/dev/null 2>&1 || true
+  systemctl enable "$TSB_PING" >/dev/null 2>&1 || {
+    journalctl -u "$TSB_PING" -n 10 --no-pager 2>&1 | tail -6
+    die "启用 Tsubasa 注册服务（$TSB_PING）失败"
+  }
+  systemctl restart "$TSB_PING" || {
+    journalctl -u "$TSB_PING" -n 10 --no-pager 2>&1 | tail -6
+    die "Tsubasa 注册服务（$TSB_PING）起不来"
+  }
 
   echo
   echo "${BLD}=========== 落地机（Tsubasa 出口）部署完成 ===========${RST}"
   if [ "$ready" = 1 ]; then
-    ok "Tsubasa 隧道接口已就绪（$TSB_IF，$bip/24）"
+    ok "Tsubasa 隧道接口已建（$TSB_IF，$bip/24）"
   else
-    echo "${YEL}${BLD}⚠ Tsubasa 隧道还没建立${RST}"
+    echo "${YEL}${BLD}⚠ Tsubasa 隧道接口还没起来${RST}"
     echo "本机会持续重试。最常见的原因：${BLD}A 机的 $wport/udp 没对外开放${RST}"
     echo "去 A 机安全组放行 ${BLD}$wport/udp${RST}（入方向），放行后不用重跑。"
+  fi
+  if command -v ping >/dev/null 2>&1; then
+    if [ "$ready" = 1 ] && ping -c 1 -W 2 "$atun" >/dev/null 2>&1; then
+      ok "隧道已通：能 ping 通 A 的 $atun"
+    else
+      echo "${YEL}${BLD}⚠ 隧道接口已建但 ping 不通 A 的 $atun${RST}（A 的安全组/防火墙，或 A 还没放行这个 UDP 端口）"
+    fi
   fi
   echo
   ok "落地机公网无入站监听（Xray 只听在隧道 IP $bip 上）"
@@ -2495,7 +2572,7 @@ add_node(){
     echo "出口方式："
     echo "  1) VLESS 反向（默认，落地机经一条 TCP 长连接拨入）"
     echo "  2) WireGuard（落地机经 UDP 拨入，每条连接各走各的，线路丢包时不互相拖累）"
-    echo "  3) Tsubasa（落地机经 UDP 拨入，自带 FEC/多路径/重排序，丢包串扰更小）"
+    echo "  3) Tsubasa（落地机经 UDP 拨入，自带 FEC/重排序，多路径当前未启用）"
     read -rp "选择 [1]: " kind
   fi
   case "${kind:-1}" in
@@ -2556,17 +2633,23 @@ for ib in d.get("inbounds",[]):
   uuid=$("$XRAY_BIN" uuid)    # 客户端用
   buuid=$("$XRAY_BIN" uuid)   # 这个节点专属出口机用
 
+  # 现有节点列表：读不到就中止（绝不能当空列表传下去，否则状态里的其他节点记录会被修剪掉）
+  local keep=""
+  if ! keep=$(list_nodes 2>/dev/null); then
+    die "读不到现有节点列表（配置异常），已中止（原配置未改动）"
+  fi
+
   # WireGuard / Tsubasa：先确保 A 端隧道在，再给这个节点分一个隧道 IP 和落地机上的 Xray 端口
   local wgip="" wgx="" tsbip="" tsbpass=""
   if [ "$kind" = wg ]; then
     wg_server_ensure
     # shellcheck disable=SC2046
-    wgip=$(wg_state alloc "$name" $(list_nodes 2>/dev/null)) || die "WireGuard 隧道 IP 已用完（最多 253 个节点）"
+    wgip=$(wg_state alloc "$name" $keep) || die "WireGuard 隧道 IP 已用完（最多 253 个节点）"
     wgx=$(( RANDOM % 40000 + 20000 ))
   elif [ "$kind" = tsubasa ]; then
     tsubasa_server_ensure
     # shellcheck disable=SC2046
-    tsbip=$(tsubasa_state alloc "$name" $(list_nodes 2>/dev/null)) || die "Tsubasa 隧道 IP 已用完（最多 253 个节点）"
+    tsbip=$(tsubasa_state alloc "$name" $keep) || die "Tsubasa 节点数已达上限（最多 64 个，tsubasa-tun 的 peers 限制）"
     wgx=$(( RANDOM % 40000 + 20000 ))
     tsbpass=$(openssl rand -hex 24)
   fi
@@ -2657,19 +2740,52 @@ PY
   if [ "$kind" = tsubasa ]; then
     # 先写 Tsubasa 状态并起服务（此时 peers 非空），再 apply_cfg；
     # 否则 Xray 单元 Wants=att-tsubasa 会在 peers 为空时拉起服务，tsubasa-tun 启动即 Fatal。
-    TSBP_XPORT="$wgx" TSBP_UUID="$buuid" TSBP_PASS="$tsbpass" \
-      tsubasa_state put "$name" "$tsbip" $(list_nodes 2>/dev/null) \
-      || { rm -f "$tmp"; die "写入 Tsubasa 节点失败（原配置未改动）"; }
-    tsubasa_apply || { rm -f "$tmp"; die "启动 Tsubasa 服务失败（原配置未改动）"; }
+    # 任一步失败都要把 xray 配置、tsubasa 状态、server/peers 配置恢复原样。
+    local bak; bak=$(mktemp -d)
+    [ -f "$CFG" ] && cp -a "$CFG" "$bak/config.json" || true
+    [ -f "$TSB_STATE" ] && cp -a "$TSB_STATE" "$bak/tsubasa.json" || true
+    [ -f "$TSB_CONF" ] && cp -a "$TSB_CONF" "$bak/tsubasa-server.toml" || true
+    [ -f "$TSB_PEERS" ] && cp -a "$TSB_PEERS" "$bak/tsubasa-peers.toml" || true
+    local tb_fail=0
+    if ! ( TSBP_XPORT="$wgx" TSBP_UUID="$buuid" TSBP_PASS="$tsbpass" \
+             tsubasa_state put "$name" "$tsbip" $keep && tsubasa_apply ); then
+      tb_fail=1
+    fi
+    if [ "$tb_fail" = 0 ] && ! ( apply_cfg "$tmp" ); then
+      tb_fail=1
+    fi
+    if [ "$tb_fail" = 1 ]; then
+      rm -f "$tmp"
+      local rb_ok=1
+      if [ -f "$bak/config.json" ]; then cp -a "$bak/config.json" "$CFG" || rb_ok=0; fi
+      if [ -f "$bak/tsubasa.json" ]; then cp -a "$bak/tsubasa.json" "$TSB_STATE" || rb_ok=0
+      else rm -f "$TSB_STATE" || rb_ok=0; fi
+      if [ -f "$bak/tsubasa-server.toml" ]; then cp -a "$bak/tsubasa-server.toml" "$TSB_CONF" || rb_ok=0
+      else rm -f "$TSB_CONF" || rb_ok=0; fi
+      if [ -f "$bak/tsubasa-peers.toml" ]; then cp -a "$bak/tsubasa-peers.toml" "$TSB_PEERS" || rb_ok=0
+      else rm -f "$TSB_PEERS" || rb_ok=0; fi
+      write_unit || rb_ok=0
+      systemctl restart "$SVC" || rb_ok=0
+      if [ -s "$TSB_STATE" ]; then tsubasa_apply || rb_ok=0
+      else systemctl disable --now "$TSB_SVC" >/dev/null 2>&1 || true; fi
+      rm -rf "$bak"
+      if [ "$rb_ok" = 1 ]; then
+        die "添加 Tsubasa 节点失败，已回滚到变更前（原配置未改动）"
+      else
+        die "添加 Tsubasa 节点失败，回滚未完全成功，请跑一次 --check / 查日志"
+      fi
+    fi
+    rm -rf "$bak"
+  else
+    apply_cfg "$tmp"
   fi
-  apply_cfg "$tmp"
   [ "$uport" = "${USER_PORT:-443}" ] || open_fw "$uport" 2>/dev/null || true
   if [ "$kind" = wg ]; then
     # 节点进了 xray 配置之后再加 peer；顺带清掉加节点中途失败留下的残留 peer
     local kp_priv; kp_priv=$(wg genkey)
     # shellcheck disable=SC2046
     WGP_PRIV="$kp_priv" WGP_PUB="$(printf '%s' "$kp_priv" | wg pubkey)" WGP_PSK="$(wg genpsk)" \
-      WGP_UUID="$buuid" WGP_XPORT="$wgx" wg_state put "$name" "$wgip" $(list_nodes 2>/dev/null)
+      WGP_UUID="$buuid" WGP_XPORT="$wgx" wg_state put "$name" "$wgip" $keep
     wg_apply
     ok "节点 $name 已添加（WireGuard 出口 wgx-$name，隧道 IP $wgip，入口端口 $uport，伪装域名 $nsni）"
     warn "这个节点现在还没有落地机，WireGuard 握手前不可用"
@@ -2725,7 +2841,7 @@ show_exit_cmd(){
   [ -f "$STATE/a.env" ] || die "只能在 A 端查"
   local rows; rows=$(list_exits) || die "读不到配置 $CFG"
   [ -n "$rows" ] || die "配置里没有任何节点"
-  local name="${1:-}"
+  local name="${1:-}" by_menu=0
   if [ -z "$name" ]; then
     echo "${BLD}--- 节点 / 出口机 ---${RST}"
     local i=0 n p u
@@ -2735,11 +2851,13 @@ show_exit_cmd(){
       echo "  $i) $n  ${p:-${RED}未绑定${RST}}"
     done <<< "$rows"
     echo
-    read -rp "查哪个节点的出口机命令？（名称或序号，回车取消）: " name
+    read -rp "查哪个节点的出口机命令？（名称，或用 #序号，回车取消）: " name
     [ -n "$name" ] || { warn "已取消"; return; }
+    by_menu=1
   fi
-  if printf '%s' "$name" | grep -qE '^[0-9]+$'; then
-    name=$(printf '%s\n' "$rows" | sed -n "${name}p" | cut -f1)
+  # 只有交互菜单输入的 #序号 才按行号解释；显式参数/面板调用一律当名称精确匹配
+  if [ "$by_menu" = 1 ] && printf '%s' "$name" | grep -qE '^#[0-9]+$'; then
+    name=$(printf '%s\n' "$rows" | sed -n "${name#\#}p" | cut -f1)
     [ -n "$name" ] || die "序号超出范围"
   fi
   local line; line=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$name" '$1==n')
@@ -2763,7 +2881,7 @@ del_node(){
   local total; total=$(printf '%s\n' "$names" | grep -c .)
 
   cfg_lock
-  local name="${1:-}"
+  local name="${1:-}" by_menu=0
   if [ -z "$name" ]; then
     noninteractive && die "非交互模式必须指定节点名：--del NAME"
     echo "${BLD}--- 当前节点 / 出口机 ---${RST}"
@@ -2774,13 +2892,14 @@ del_node(){
       echo "  $i) $n  ${p:-${RED}未绑定${RST}}"
     done <<< "$rows"
     echo
-    read -rp "删除哪个节点？（输名称或序号，回车取消）: " name
+    read -rp "删除哪个节点？（名称，或用 #序号，回车取消）: " name
     [ -n "$name" ] || { warn "已取消"; return; }
+    by_menu=1
   fi
 
-  # 允许按序号选
-  if printf '%s' "$name" | grep -qE '^[0-9]+$'; then
-    local picked; picked=$(printf '%s\n' "$names" | sed -n "${name}p")
+  # 只有交互菜单输入的 #序号 才按行号解释；显式参数/面板调用一律当名称精确匹配
+  if [ "$by_menu" = 1 ] && printf '%s' "$name" | grep -qE '^#[0-9]+$'; then
+    local picked; picked=$(printf '%s\n' "$names" | sed -n "${name#\#}p")
     [ -n "$picked" ] || die "序号 $name 超出范围（共 $total 个）"
     name="$picked"
   fi
@@ -3497,7 +3616,13 @@ def tsubasa_info():
     nodes = w.get('nodes') or {}
     if not nodes:
         return None
-    return {'port': w.get('port'), 'nodes': len(nodes)}
+    out = {'port': w.get('port'), 'nodes': len(nodes), 'active': False}
+    try:
+        p = subprocess.run(['systemctl', 'is-active', '--quiet', 'att-tsubasa'], timeout=5)
+        out['active'] = p.returncode == 0
+    except Exception:
+        pass
+    return out
 
 
 def wg_info():
@@ -4008,7 +4133,7 @@ pre.out{max-height:220px;overflow:auto;background:var(--bg);padding:10px;border-
 PAGE_MAIN += '''
 <dialog id="dAdd" aria-labelledby="dAddH"><form id="fAdd" method="dialog"><div class="dh" id="dAddH">添加节点</div><div class="db">
 <label for="aName">节点名称（字母/数字/下划线/连字符，最多 32 位）</label><input id="aName" name="name" required maxlength="32" pattern="[A-Za-z0-9_-]{1,32}" placeholder="如 LA2" autocomplete="off">
-<label for="aKind">落地机接入方式</label><select id="aKind" name="kind"><option value="reverse">VLESS 反向（默认，一条 TCP 长连接）</option><option value="wg">WireGuard（UDP，每条连接各走各的）</option><option value="tsubasa">Tsubasa（UDP，纠错+多路径，抗丢包）</option></select>
+<label for="aKind">落地机接入方式</label><select id="aKind" name="kind"><option value="reverse">VLESS 反向（默认，一条 TCP 长连接）</option><option value="wg">WireGuard（UDP，每条连接各走各的）</option><option value="tsubasa">Tsubasa（UDP，纠错，抗丢包）</option></select>
 <p class="mut" id="aKindH" style="font-size:13px;margin:4px 0 0">落地机主动拨入转发机的反代口（TCP），落地机零入站。</p>
 <label for="aPort">入口端口（留空 = 与主入口共用 <span id="defPort"></span>）</label><input id="aPort" name="port" inputmode="numeric" pattern="[0-9]{1,5}" placeholder="留空即可">
 <label for="aSni">伪装域名（只在单独端口时生效；共用端口时沿用主入口的 <span id="defSni"></span>）</label><select id="aSni" name="sni"></select>
@@ -4052,7 +4177,7 @@ PAGE_MAIN += '''
 function render(d){D=d;busy=d.busy;
 $("ver").textContent="v"+d.version;
 const xs=d.xray_active?'<span class="pill on">xray 运行中</span>':'<span class="pill off">xray 未运行</span>';
-$("hinfo").innerHTML=`<span>A 机 <b class="mono">${esc(d.a_ip)}</b></span><span>反代口 ${esc(d.reverse_port)}</span><span>隧道连接 ${d.tunnels}</span>${d.wg?`<span>WireGuard UDP ${esc(d.wg.port)} · 握手 ${d.wg.up} / ${d.wg.peers}</span>`:""}${d.tsubasa?`<span>Tsubasa UDP ${esc(d.tsubasa.port)} · 节点 ${d.tsubasa.nodes}</span>`:""}${xs}`;
+$("hinfo").innerHTML=`<span>A 机 <b class="mono">${esc(d.a_ip)}</b></span><span>反代口 ${esc(d.reverse_port)}</span><span>隧道连接 ${d.tunnels}</span>${d.wg?`<span>WireGuard UDP ${esc(d.wg.port)} · 握手 ${d.wg.up} / ${d.wg.peers}</span>`:""}${d.tsubasa?`<span>Tsubasa UDP ${esc(d.tsubasa.port)} · 节点 ${d.tsubasa.nodes}${d.tsubasa.active?"":" · ⚠ 服务未运行"}</span>`:""}${xs}`;
 const e=$("err");if(d.error){e.style.display="block";e.textContent="⚠ 统计异常："+d.error}else e.style.display="none";
 const on=d.nodes.filter(n=>n.online).length,up=d.nodes.reduce((a,n)=>a+n.up,0),dn=d.nodes.reduce((a,n)=>a+n.down,0);
 $("sum").innerHTML=[["节点",d.nodes.length],["在线",on+" / "+d.nodes.length],["总上传",fb(up)],["总下载",fb(dn)],["总流量",fb(up+dn)]].map(x=>`<div class="card"><span class="mut">${x[0]}</span><b>${x[1]}</b></div>`).join("");
@@ -4144,7 +4269,7 @@ finally{$("delGo").textContent="删除";load()}};
 $("aSni").innerHTML='<option value="">沿用主入口</option>'+SNIS.map(s=>`<option value="${esc(s[0])}">${esc(s[0])}（${esc(s[1])}）</option>`).join("")+'<option value="__c">自定义…</option>';
 $("aSni").onchange=()=>{$("aCustW").hidden=$("aSni").value!="__c"};
 $("aSshHost").oninput=()=>{$("aSshW").hidden=!$("aSshHost").value.trim()};
-const KH={reverse:"落地机主动拨入转发机的反代口（TCP），落地机零入站。",wg:"落地机用 WireGuard 主动拨入转发机（UDP，落地机零入站）。转发机安全组要放行 WireGuard 的 UDP 端口（首个 WG 节点建好后显示在顶部）。",tsubasa:"落地机用 Tsubasa 主动拨入转发机（UDP，自带纠错/多路径）。转发机安全组要放行 Tsubasa 的 UDP 端口（首个 Tsubasa 节点建好后显示在顶部）。"};
+const KH={reverse:"落地机主动拨入转发机的反代口（TCP），落地机零入站。",wg:"落地机用 WireGuard 主动拨入转发机（UDP，落地机零入站）。转发机安全组要放行 WireGuard 的 UDP 端口（首个 WG 节点建好后显示在顶部）。",tsubasa:"落地机用 Tsubasa 主动拨入转发机（UDP，自带纠错；多路径当前未启用）。转发机安全组要放行 Tsubasa 的 UDP 端口（首个 Tsubasa 节点建好后显示在顶部）。"};
 $("aKind").onchange=()=>{$("aKindH").textContent=KH[$("aKind").value]||""};
 $("bAdd").onclick=()=>{const m=D&&D.nodes[0];$("defPort").textContent=m?m.port:"";$("defSni").textContent=m?m.sni:"";$("fAdd").reset();$("aKindH").textContent=KH.reverse;$("aCustW").hidden=true;$("aSshW").hidden=true;$("aSshUser").value="root";$("aSshPort").value="22";$("dAdd").showModal();$("aName").focus()};
 $("fAdd").onsubmit=async ev=>{ev.preventDefault();const name=$("aName").value.trim(),port=$("aPort").value.trim();let sni=$("aSni").value;if(sni=="__c")sni=$("aCust").value.trim();
@@ -4428,7 +4553,14 @@ class H(http.server.BaseHTTPRequestHandler):
         finally:
             mut_lock.release()
         if rc != 0:
-            return self.jsend(500, {'error': '脚本返回 %d（配置未改动或已回滚）' % rc, 'output': out})
+            emsg = '脚本返回 %d' % rc
+            if '已回滚' in out:
+                emsg += '（已回滚，原配置未改动）'
+            elif '回滚' in out:
+                emsg += '（回滚未完成，见输出）'
+            else:
+                emsg += '（详见输出）'
+            return self.jsend(500, {'error': emsg, 'output': out})
 
         try:
             res = dict(node_link(name), ok=True, output=out)
@@ -4665,6 +4797,8 @@ PY
 )
   wg=$(python3 -c "import json;print(json.load(open('/etc/att-tunnel/wg.json')).get('port',''))" 2>/dev/null || true)
   [ -n "$wg" ] && ports="$ports udp:$wg"
+  tsb=$(python3 -c "import json;d=json.load(open('/etc/att-tunnel/tsubasa.json'));print(d.get('port','') if d.get('nodes') else '')" 2>/dev/null || true)
+  [ -n "$tsb" ] && ports="$ports udp:$tsb"
   ports=$(echo $ports | tr ' ' '\n' | sort -u | tr '\n' ' ')
   [ -n "$ports" ] || return 0
   mkdir -p "$qdir" "$qetc"
@@ -4761,7 +4895,7 @@ selfcheck(){
       warn "配置还是旧的单出口结构（所有节点共一台 B）"
       warn "跑菜单 9 可以直接平滑升级（加/删节点时也会自动升），或跑：$0 --migrate"
     fi
-    local rows nexit=0
+    local rows nexit=0 nrev=0
     rows=$(list_exits 2>/dev/null || true)
     if [ -n "$rows" ]; then
       echo
@@ -4774,6 +4908,7 @@ selfcheck(){
         else
           echo "    $n  →  $p"
           nexit=$((nexit+1))
+          case "$p" in portal*) nrev=$((nrev+1)) ;; esac
         fi
       done <<< "$rows"
     fi
@@ -4787,19 +4922,21 @@ selfcheck(){
       echo "$vmsg" | sed 's/^/    /'
     fi
 
-    # 多出口下多条隧道是正常的，只有超出出口数才可疑（僵死连接）
-    local ntun; ntun=$(ss -tn state established 2>/dev/null | grep -c ":$REVERSE_PORT")
-    if [ "$ntun" = 0 ]; then
-      warn "没有来自 B 的 ESTAB —— 出口机未部署或端口被封"
-    else
-      ok "反向隧道连接数：$ntun（已绑定出口：$nexit）"
-      ss -tn state established 2>/dev/null | grep ":$REVERSE_PORT" | sed -n 1,5p | sed 's/^/    /'
-      if [ "$nexit" -gt 0 ] && [ "$ntun" -lt "$nexit" ]; then
-        warn "隧道数少于出口数 —— 有出口机没连上（未部署 / 安全组未放行 / 已关机）"
-      fi
-      if [ "$nexit" -gt 0 ] && [ "$ntun" -gt "$nexit" ]; then
-        warn "隧道数多于出口数 —— 可能有僵死连接（某台 B 刚换过 IP）"
-        warn "部分请求会挂死，等 ~100s 内核回收；若长期如此查：sysctl net.ipv4.tcp_retries2（应为 8）"
+    # 只有反向（portal）节点才有 $REVERSE_PORT 的 TCP 连接；WG/Tsubasa 走各自的 UDP，不参与这个比较
+    local ntun; ntun=$(ss -tn state established 2>/dev/null | grep -c ":$REVERSE_PORT" || true)
+    if [ "$nrev" -gt 0 ]; then
+      if [ "$ntun" = 0 ]; then
+        warn "没有来自 B 的反向隧道 ESTAB —— 反向出口机未部署或端口被封"
+      else
+        ok "反向隧道连接数：$ntun（反向出口：$nrev）"
+        ss -tn state established 2>/dev/null | grep ":$REVERSE_PORT" | sed -n 1,5p | sed 's/^/    /' || true
+        if [ "$ntun" -lt "$nrev" ]; then
+          warn "隧道数少于反向出口数 —— 有反向出口机没连上（未部署 / 安全组未放行 / 已关机）"
+        fi
+        if [ "$ntun" -gt "$nrev" ]; then
+          warn "隧道数多于反向出口数 —— 可能有僵死连接（某台 B 刚换过 IP）"
+          warn "部分请求会挂死，等 ~100s 内核回收；若长期如此查：sysctl net.ipv4.tcp_retries2（应为 8）"
+        fi
       fi
     fi
     if [ -s "$WG_STATE" ]; then
@@ -4817,6 +4954,17 @@ selfcheck(){
         done < <(wg show "$WG_IF" latest-handshakes 2>/dev/null)
       else
         echo "${RED}[X]${RST} 有 WireGuard 节点，但接口 $WG_IF 没起来：systemctl restart wg-quick@$WG_IF"
+      fi
+    fi
+    if [ -s "$TSB_STATE" ]; then
+      local tcnt; tcnt=$(tsubasa_state count 2>/dev/null || echo 0)
+      if [ "${tcnt:-0}" -gt 0 ] 2>/dev/null; then
+        echo
+        if systemctl is-active --quiet "$TSB_SVC" 2>/dev/null && ip -4 addr show dev "$TSB_IF" 2>/dev/null | grep -q "inet $(tsubasa_state get net)\.1/"; then
+          ok "Tsubasa 服务运行中（UDP $(tsubasa_state get port)，$tcnt 个节点，接口 $TSB_IF）"
+        else
+          echo "${RED}[X]${RST} Tsubasa 有 $tcnt 个节点，但 $TSB_SVC 没跑或 $TSB_IF 地址没起来：systemctl status $TSB_SVC"
+        fi
       fi
     fi
     local r2; r2=$(sysctl -n net.ipv4.tcp_retries2 2>/dev/null)
@@ -4841,6 +4989,16 @@ selfcheck(){
         ok "Tsubasa 客户端运行中（$TSB_IF 上是 $TUN_IP）"
       else
         echo "${RED}[X]${RST} Tsubasa 客户端没起来或隧道 IP 没上：systemctl status $TSB_SVC; journalctl -u $TSB_SVC -n 20"
+      fi
+      if systemctl is-active --quiet "$TSB_PING" 2>/dev/null; then
+        ok "注册服务 $TSB_PING 运行中"
+      else
+        echo "${RED}[X]${RST} 注册服务 $TSB_PING 没跑（A 可能学不到 B 的隧道 IP）：systemctl status $TSB_PING"
+      fi
+      if ping -c 1 -W 2 "${TUN_IP%.*}.1" >/dev/null 2>&1; then
+        ok "隧道已通（能 ping 通 A 的 ${TUN_IP%.*}.1）"
+      else
+        echo "${YEL}[!]${RST} 隧道接口在，但 ping 不通 A 的 ${TUN_IP%.*}.1（A 侧安全组/防火墙/服务？）"
       fi
     else
     echo "角色: ${BLD}B（出口端）${RST}   拨向: $A_IP:$REVERSE_PORT"
@@ -4911,8 +5069,8 @@ uninstall(){
   systemctl stop "$TSB_SVC" 2>/dev/null || true
   systemctl disable "$TSB_SVC" 2>/dev/null || true
   rm -f "/etc/systemd/system/$TSB_SVC.service"
-  systemctl disable --now att-tsubasa-ping.timer 2>/dev/null || true
-  rm -f /etc/systemd/system/att-tsubasa-ping.timer /etc/systemd/system/att-tsubasa-ping.service
+  systemctl disable --now "$TSB_PING" 2>/dev/null || true
+  rm -f "/etc/systemd/system/$TSB_PING.service" "/etc/systemd/system/$TSB_PING.timer"
   # 只停 att-tunnel 自己生成的 attwg，别的 WireGuard 不碰
   if [ -f "$WG_CONF" ] && grep -q '^# att-tunnel' "$WG_CONF" 2>/dev/null; then
     systemctl disable --now "wg-quick@$WG_IF" 2>/dev/null || true
