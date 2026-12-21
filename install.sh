@@ -1244,20 +1244,26 @@ wg_b_off(){
 # 开源版 tsubasa 采用 PolyForm Noncommercial 许可：仅非商业用途，商用请先向作者取得授权。
 
 tsubasa_install(){
-  local arch sha
+  local arch
   case "$(uname -m)" in
-    x86_64|amd64)  arch=amd64; sha=e6cb9208af527d92427e191ebe1df085b7d8a20bbc3aaba981dbc5d6656bd20b ;;
-    aarch64|arm64) arch=arm64; sha=7e025ec3ddf5ccf9955cc17d7ee2bda0b3b22396b7705a292f8eaee4d7f54db8 ;;
+    x86_64|amd64)  arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
     *) die "Tsubasa 没有 $(uname -m) 架构的发布包" ;;
   esac
   if [ -x "$TSB_BIN" ] && [ "$(cat "$STATE/tsubasa.version" 2>/dev/null || true)" = "$TSB_VER" ]; then
     return 0
   fi
   info "安装 Tsubasa $TSB_VER（linux-$arch）..."
-  local url="https://github.com/AFK-in-RL/tsubasa/releases/download/v$TSB_VER/tsubasa-$TSB_VER-linux-$arch.tar.gz"
+  local file="tsubasa-$TSB_VER-linux-$arch.tar.gz"
+  local url="https://github.com/AFK-in-RL/tsubasa/releases/download/v$TSB_VER/$file"
   local pkg; pkg=$(mktemp --suffix=.tar.gz)
   curl -fsSL --retry 3 -m 300 "$url" -o "$pkg" || { rm -f "$pkg"; die "下载 Tsubasa 失败：$url"; }
-  echo "$sha  $pkg" | sha256sum -c - >/dev/null 2>&1 || { rm -f "$pkg"; die "Tsubasa 安装包 sha256 校验失败"; }
+  local sums; sums=$(mktemp)
+  curl -fsSL --retry 3 -m 60 "https://github.com/AFK-in-RL/tsubasa/releases/download/v$TSB_VER/SHA256SUMS-$TSB_VER" -o "$sums" || { rm -f "$pkg" "$sums"; die "取 Tsubasa $TSB_VER 的 SHA256SUMS 失败"; }
+  local want; want=$(awk -v f="$file" '{n=$2; sub(/^\*/,"",n); if(n==f){print $1; exit}}' "$sums")
+  rm -f "$sums"
+  [ -n "$want" ] || { rm -f "$pkg"; die "Tsubasa $TSB_VER 的 SHA256SUMS 里没有 $file"; }
+  echo "$want  $pkg" | sha256sum -c - >/dev/null 2>&1 || { rm -f "$pkg"; die "Tsubasa 安装包 sha256 校验失败"; }
   local dir; dir=$(mktemp -d)
   tar -xzf "$pkg" -C "$dir" || { rm -f "$pkg"; rm -rf "$dir"; die "解压 Tsubasa 失败"; }
   local bin; bin=$(find "$dir" -maxdepth 3 -type f -name tsubasa-tun | sed -n 1p)
@@ -1292,14 +1298,17 @@ if act=='init':
 elif act=='alloc':
     d=load(); name=a[1]; keep=set(a[2:])
     used={p['ip'] for n,p in d['nodes'].items() if n in keep and n!=name}
-    for i in range(2,255):
+    if len(used) >= 64: sys.exit('FULL')
+    for i in range(2,66):
         ip='%s.%d'%(d['net'],i)
         if ip not in used: print(ip); break
     else: sys.exit('FULL')
 elif act=='put':
     d=load(); name,ip=a[1],a[2]; keep=set(a[3:])|{name}
+    if len(keep) > 64: sys.exit('TOOMANY')
     d['nodes']={n:p for n,p in d['nodes'].items() if n in keep}
     d['nodes'][name]={'ip':ip,'xport':int(E('TSBP_XPORT')),'password':E('TSBP_PASS'),'uuid':E('TSBP_UUID')}
+    if len(d['nodes']) > 64: sys.exit('TOOMANY')
     save(d)
 elif act=='del':
     d=load(); d['nodes'].pop(a[1],None); save(d)
@@ -1339,13 +1348,15 @@ PY
 # 按 tsubasa.json 重写 server 配置 + peers 文件并（重）启 A 端服务
 tsubasa_apply(){
   [ -s "$TSB_STATE" ] || return 0
-  ATT_TSB_CONF="$TSB_CONF" ATT_TSB_PEERS="$TSB_PEERS" ATT_TSB_IF="$TSB_IF" tsubasa_state write || die "生成 Tsubasa 配置失败"
   local cnt; cnt=$(tsubasa_state count 2>/dev/null || echo 0)
   if [ "${cnt:-0}" = 0 ]; then
-    # 没有 Tsubasa 节点了：把服务停掉（配置留着，下次加节点直接再用）
+    # 0 个节点：不生成空的 peers（tsubasa-tun 会因 "peers: no [client] sections" 直接 Fatal），
+    # 服务停掉；配置留着，下次加节点再写。
+    rm -f "$TSB_PEERS" "$TSB_CONF"
     systemctl disable --now "$TSB_SVC" >/dev/null 2>&1 || true
     return 0
   fi
+  ATT_TSB_CONF="$TSB_CONF" ATT_TSB_PEERS="$TSB_PEERS" ATT_TSB_IF="$TSB_IF" tsubasa_state write || die "生成 Tsubasa 配置失败"
   cat > "/etc/systemd/system/$TSB_SVC.service" <<UNIT
 [Unit]
 Description=att-tunnel Tsubasa TUN (server)
@@ -1377,6 +1388,24 @@ UNIT
   }
   sleep 1
   ip link show "$TSB_IF" >/dev/null 2>&1 || warn "Tsubasa 的 TUN 接口 $TSB_IF 还没出现，稍等几秒再看"
+  # 从隧道进来的包只放回包（ESTABLISHED/RELATED）：B 不能借 att-tun 访问 A 上的本地服务。
+  # B 的"注册包"由 tsubasa-tun 在用户态学习，不需要在内核侧放行。
+  if command -v iptables >/dev/null 2>&1; then
+    iptables -N ATT_TSB_IN 2>/dev/null || true
+    iptables -F ATT_TSB_IN 2>/dev/null || true
+    if iptables -A ATT_TSB_IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; then
+      iptables -A ATT_TSB_IN -j DROP 2>/dev/null || true
+      iptables -C INPUT -i "$TSB_IF" -j ATT_TSB_IN 2>/dev/null \
+        || iptables -I INPUT 1 -i "$TSB_IF" -j ATT_TSB_IN 2>/dev/null || true
+    else
+      warn "att-tun 入站隔离未启用（iptables 缺 conntrack 模块）"
+    fi
+    if command -v netfilter-persistent >/dev/null 2>&1; then
+      netfilter-persistent save >/dev/null 2>&1 || true
+    elif [ -d /etc/iptables ]; then
+      iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+    fi
+  fi
 }
 
 # A 端：第一次加 Tsubasa 节点时初始化（随机 UDP 口 + 隧道网段），之后只确保服务在
@@ -2042,7 +2071,7 @@ UNIT
 EOF
   # att-tunnel（B 端 Xray）要等 Tsubasa 隧道起来再起
   mkdir -p "$(dirname "$TSB_DROPIN")"
-  printf '[Unit]\nAfter=%s.service\nWants=%s.service\n' "$TSB_SVC" "$TSB_SVC" > "$TSB_DROPIN"
+  printf '[Unit]\nBindsTo=%s.service\nAfter=%s.service\nWants=%s.service\n' "$TSB_SVC" "$TSB_SVC" "$TSB_SVC" > "$TSB_DROPIN"
   systemctl daemon-reload
   apply_cfg "$tmp"
   tune_tcp
@@ -2475,7 +2504,9 @@ add_node(){
     3|tsubasa|tsb|t-suba) kind=tsubasa ;;
     *) die "出口方式只能是 reverse、wg 或 tsubasa：$kind" ;;
   esac
-  [ "$kind" = wg ] && [ "${REVERSE_STYLE:-new}" != new ] && die "本机 Xray 是旧版 reverse 语法，WireGuard 出口不可用，请改用 VLESS 反向"
+  case "$kind" in
+    wg|tsubasa) [ "${REVERSE_STYLE:-new}" = new ] || die "本机 Xray 是旧版 reverse 语法，WireGuard / Tsubasa 出口不可用，请改用 VLESS 反向" ;;
+  esac
 
   # 入口端口：ATT_NODE_PORT > 交互输入 > 主入口端口
   local uport="${ATT_NODE_PORT:-}"
@@ -2623,6 +2654,14 @@ PY
     die "配置自检不通过（原配置未改动）"
   fi
 
+  if [ "$kind" = tsubasa ]; then
+    # 先写 Tsubasa 状态并起服务（此时 peers 非空），再 apply_cfg；
+    # 否则 Xray 单元 Wants=att-tsubasa 会在 peers 为空时拉起服务，tsubasa-tun 启动即 Fatal。
+    TSBP_XPORT="$wgx" TSBP_UUID="$buuid" TSBP_PASS="$tsbpass" \
+      tsubasa_state put "$name" "$tsbip" $(list_nodes 2>/dev/null) \
+      || { rm -f "$tmp"; die "写入 Tsubasa 节点失败（原配置未改动）"; }
+    tsubasa_apply || { rm -f "$tmp"; die "启动 Tsubasa 服务失败（原配置未改动）"; }
+  fi
   apply_cfg "$tmp"
   [ "$uport" = "${USER_PORT:-443}" ] || open_fw "$uport" 2>/dev/null || true
   if [ "$kind" = wg ]; then
@@ -2637,9 +2676,6 @@ PY
     warn "转发机云厂商安全组要放行 $(wg_state get port)/udp（WireGuard 端口，所有 WG 节点共用）"
     print_wg_cmd "$name"
   elif [ "$kind" = tsubasa ]; then
-    TSBP_XPORT="$wgx" TSBP_UUID="$buuid" TSBP_PASS="$tsbpass" \
-      tsubasa_state put "$name" "$tsbip" $(list_nodes 2>/dev/null)
-    tsubasa_apply
     ok "节点 $name 已添加（Tsubasa 出口 tsb-$name，隧道 IP $tsbip，入口端口 $uport，伪装域名 $nsni）"
     warn "这个节点现在还没有落地机，Tsubasa 握手前不可用"
     warn "转发机云厂商安全组要放行 $(tsubasa_state get port)/udp（Tsubasa 端口，所有 Tsubasa 节点共用）"
@@ -3440,7 +3476,7 @@ def status_json():
                         'src_user': r['cnt_user'], 'src_exit': r['cnt_exit'], 'since': r['since'],
                         'ssh': ssh_view(n['name'])})
         rp = a.get('REVERSE_PORT', '')
-        return {'now': t, 'version': VERSION, 'a_ip': a.get('A_IP', ''), 'wg': wg_info(),
+        return {'now': t, 'version': VERSION, 'a_ip': a.get('A_IP', ''), 'wg': wg_info(), 'tsubasa': tsubasa_info(),
                 'reverse_port': rp, 'tunnels': tunnel_count(int(rp)) if rp.isdigit() else 0,
                 'xray_active': state.get('xray_active', False), 'xray_since': state.get('xray_since', ''),
                 'last_poll': state['last_poll'], 'poll': POLL, 'probe_every': PROBE_EVERY,
@@ -3448,6 +3484,20 @@ def status_json():
 
 
 WG_STATE = os.environ.get('ATT_WG_STATE', '/etc/att-tunnel/wg.json')
+TSB_STATE = os.environ.get('ATT_TSB_STATE', '/etc/att-tunnel/tsubasa.json')
+
+
+def tsubasa_info():
+    """Tsubasa 出口概况：UDP 端口 + 节点数。没有 Tsubasa 节点返回 None。"""
+    try:
+        with open(TSB_STATE) as f:
+            w = json.load(f)
+    except Exception:
+        return None
+    nodes = w.get('nodes') or {}
+    if not nodes:
+        return None
+    return {'port': w.get('port'), 'nodes': len(nodes)}
 
 
 def wg_info():
@@ -4002,7 +4052,7 @@ PAGE_MAIN += '''
 function render(d){D=d;busy=d.busy;
 $("ver").textContent="v"+d.version;
 const xs=d.xray_active?'<span class="pill on">xray 运行中</span>':'<span class="pill off">xray 未运行</span>';
-$("hinfo").innerHTML=`<span>A 机 <b class="mono">${esc(d.a_ip)}</b></span><span>反代口 ${esc(d.reverse_port)}</span><span>隧道连接 ${d.tunnels}</span>${d.wg?`<span>WireGuard UDP ${esc(d.wg.port)} · 握手 ${d.wg.up} / ${d.wg.peers}</span>`:""}${xs}`;
+$("hinfo").innerHTML=`<span>A 机 <b class="mono">${esc(d.a_ip)}</b></span><span>反代口 ${esc(d.reverse_port)}</span><span>隧道连接 ${d.tunnels}</span>${d.wg?`<span>WireGuard UDP ${esc(d.wg.port)} · 握手 ${d.wg.up} / ${d.wg.peers}</span>`:""}${d.tsubasa?`<span>Tsubasa UDP ${esc(d.tsubasa.port)} · 节点 ${d.tsubasa.nodes}</span>`:""}${xs}`;
 const e=$("err");if(d.error){e.style.display="block";e.textContent="⚠ 统计异常："+d.error}else e.style.display="none";
 const on=d.nodes.filter(n=>n.online).length,up=d.nodes.reduce((a,n)=>a+n.up,0),dn=d.nodes.reduce((a,n)=>a+n.down,0);
 $("sum").innerHTML=[["节点",d.nodes.length],["在线",on+" / "+d.nodes.length],["总上传",fb(up)],["总下载",fb(dn)],["总流量",fb(up+dn)]].map(x=>`<div class="card"><span class="mut">${x[0]}</span><b>${x[1]}</b></div>`).join("");
@@ -4785,6 +4835,13 @@ selfcheck(){
       else
         echo "${RED}[X]${RST} WireGuard 没有握手，检查 A 侧安全组是否放行 $WG_PORT/udp"
       fi
+    elif [ "${KIND:-}" = tsubasa ]; then
+      echo "角色: ${BLD}B（出口端，Tsubasa）${RST}   拨向: $A_IP:${TSB_PORT:-?}/udp   隧道 IP: ${TUN_IP:-?}"
+      if systemctl is-active --quiet "$TSB_SVC" 2>/dev/null && ip -4 addr show dev "$TSB_IF" 2>/dev/null | grep -q "inet ${TUN_IP:-none}/"; then
+        ok "Tsubasa 客户端运行中（$TSB_IF 上是 $TUN_IP）"
+      else
+        echo "${RED}[X]${RST} Tsubasa 客户端没起来或隧道 IP 没上：systemctl status $TSB_SVC; journalctl -u $TSB_SVC -n 20"
+      fi
     else
     echo "角色: ${BLD}B（出口端）${RST}   拨向: $A_IP:$REVERSE_PORT"
     if ss -tn state established 2>/dev/null | grep -q "$A_IP:$REVERSE_PORT"; then
@@ -4795,7 +4852,7 @@ selfcheck(){
     fi
     local listen; listen=$(ss -ltn 2>/dev/null | grep -vE '127.0.0.1|::1|State' | wc -l)
     ok "对外监听端口数（含 SSH）: $listen"
-    if [ "${KIND:-}" = wg ]; then
+    if [ "${KIND:-}" = wg ] || [ "${KIND:-}" = tsubasa ]; then
       ok "B 的 Xray 只听隧道 IP ${TUN_IP:-?}（公网零暴露）"
     else
       grep -q '"inbounds": \[\]' "$CFG" && ok "B 无任何用户入站（零暴露）" || warn "B 端出现了 inbound，与设计不符"
@@ -4905,7 +4962,12 @@ menu(){
     read -rp "选择: " ch
     case "$ch" in
       1) deploy_a; svcb_enable ;;
-      2) read -rp "粘贴 A 端给的 token: " t; deploy_b "$t" ;;
+      2) read -rp "粘贴 A 端给的 token: " t
+         case "$(printf '%s' "$t" | base64 -d 2>/dev/null | cut -d'|' -f1)" in
+           tsb1)    deploy_tsubasa_b "$t" ;;
+           wg1|wg2) deploy_wg_b "$t" ;;
+           *)       deploy_b "$t" ;;
+         esac ;;
       3) show_links ;;
       4) show_exits ;;
       5) add_node ;;
