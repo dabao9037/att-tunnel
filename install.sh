@@ -6,7 +6,7 @@ set -Eeuo pipefail
 # 下面统一用 sed -n / awk NR 代替 head；再加个 ERR 提示，万一意外退出至少知道是哪一行。
 trap 'rc=$?; echo "[X] 脚本在第 $LINENO 行意外退出 (rc=$rc)" >&2' ERR
 
-VERSION="2.7.0"
+VERSION="2.7.1"
 XRAY_BIN="/usr/local/bin/xray"
 # 独立配置 + 独立 systemd 服务，不碰机器上已有的 xray / 3x-ui / NodeLite
 CFG_DIR="/usr/local/etc/att-tunnel"
@@ -1601,10 +1601,19 @@ ix_cfg_build(){
 import json,os,sys
 cfg=json.load(open(os.environ['ATT_CFG']))
 tag=os.environ['ATT_IX_TAG']; method=os.environ['ATT_IX_METHOD']; out=os.environ['ATT_IX_OUT']
-try:
-    ix=json.load(open(os.environ['ATT_IX']))
-except Exception:
+ixpath=os.environ['ATT_IX']
+if os.path.exists(ixpath):
+    try:
+        ix=json.load(open(ixpath))
+    except Exception as e:
+        sys.exit('IX_STATE_UNREADABLE: %s'%e)
+    if (not isinstance(ix,dict) or not ix.get('server_key') or not ix.get('listen_ip')
+            or not ix.get('listen_port') or not ix.get('public_host') or not ix.get('public_port')):
+        sys.exit('IX_STATE_INVALID')
+else:
     ix=None
+if ix is None and any(ib.get('tag')==tag for ib in cfg.get('inbounds',[])):
+    sys.exit('IX_STATE_MISSING')
 names=set()
 for ib in cfg.get('inbounds',[]):
     t=str(ib.get('tag',''))
@@ -1637,58 +1646,69 @@ ix_sync_tmp(){
   if ATT_CFG="$f" ix_cfg_build > "$out" && [ -s "$out" ]; then mv "$out" "$f"; else rm -f "$out"; return 1; fi
 }
 
-# 回滚到 IX 变更前的状态并重启 Xray（成功返回 0）
+# 回滚到 IX 变更前的状态并重启 Xray（校验收敛；成功返回 0）
 _ix_restore(){
   local bak="$1" had="$2"
   if [ -f "$bak/config.json" ]; then cp -a "$bak/config.json" "$CFG" || return 1; fi
   if [ "$had" = 1 ]; then cp -a "$bak/ix.json" "$IX_STATE" || return 1
   else rm -f "$IX_STATE" || return 1; fi
+  "$XRAY_BIN" -test -config "$CFG" >/dev/null 2>&1 || return 1
+  ( write_unit ) >/dev/null 2>&1 || true
   systemctl restart "$SVC" >/dev/null 2>&1 || return 1
   systemctl is-active --quiet "$SVC" || return 1
   return 0
 }
 
-# 一次 IX 变更：备份 config/ix → 改 ix.json → 渲染配置 → 校验 → apply；任何失败恢复原样
+_ix_tx_fail(){
+  local what="$1" msg="$2" bak="$3" had="$4" ok=1
+  _ix_restore "$bak" "$had" || ok=0
+  IX_TX_OK=1
+  trap - EXIT
+  rm -rf "$bak"
+  if [ "$ok" = 1 ]; then die "$what $msg"; else die "$what $msg，回滚后服务未起来"; fi
+}
+
+# 一次 IX 变更：备份 config/ix → 改 ix.json → 渲染配置 → 校验 → apply；任何失败（包括意外退出）恢复原样
 ix_tx(){
   local what="$1"; shift
   local bak; bak=$(mktemp -d) || die "无法创建备份目录（原配置未改动）"
   local had_ix=0
   cp -a "$CFG" "$bak/config.json" || { rm -rf "$bak"; die "备份 Xray 配置失败，未做任何改动"; }
-  if [ -s "$IX_STATE" ]; then
+  if [ -f "$IX_STATE" ]; then
     cp -a "$IX_STATE" "$bak/ix.json" || { rm -rf "$bak"; die "备份 ix.json 失败，未做任何改动"; }
     had_ix=1
   fi
-  if ! ( "$@" ); then
-    if _ix_restore "$bak" "$had_ix"; then rm -rf "$bak"; die "$what 失败（原配置未改动）"; else rm -rf "$bak"; die "$what 失败，回滚后服务未起来"; fi
-  fi
+  IX_TX_BAK="$bak"; IX_TX_HAD="$had_ix"; IX_TX_OK=0
+  trap 'if [ "${IX_TX_OK:-0}" != 1 ]; then _ix_restore "${IX_TX_BAK:-}" "${IX_TX_HAD:-0}" >/dev/null 2>&1 || true; fi' EXIT
+  if ! ( "$@" ); then _ix_tx_fail "$what" "失败（原配置未改动）" "$bak" "$had_ix"; fi
   local tmp; tmp=$(mktemp --suffix=.json)
   if ! ATT_CFG="$CFG" ix_cfg_build > "$tmp" || [ ! -s "$tmp" ]; then
-    rm -f "$tmp"
-    if _ix_restore "$bak" "$had_ix"; then rm -rf "$bak"; die "$what 失败：生成配置失败（原配置未改动）"; else rm -rf "$bak"; die "$what 失败，回滚后服务未起来"; fi
+    rm -f "$tmp"; _ix_tx_fail "$what" "失败：生成配置失败（原配置未改动）" "$bak" "$had_ix"
   fi
   local vmsg
   if ! vmsg=$(validate_cfg "$tmp"); then
     rm -f "$tmp"; echo "$vmsg" | sed 's/^/    /'
-    if _ix_restore "$bak" "$had_ix"; then rm -rf "$bak"; die "$what 失败：配置自检不通过（原配置未改动）"; else rm -rf "$bak"; die "$what 失败，回滚后服务未起来"; fi
+    _ix_tx_fail "$what" "失败：配置自检不通过（原配置未改动）" "$bak" "$had_ix"
   fi
   if ! ( apply_cfg "$tmp" ); then
     rm -f "$tmp"
-    if _ix_restore "$bak" "$had_ix"; then rm -rf "$bak"; die "$what 失败，已回滚（原配置未改动）"; else rm -rf "$bak"; die "$what 失败，回滚后服务未起来"; fi
+    _ix_tx_fail "$what" "失败，已回滚（原配置未改动）" "$bak" "$had_ix"
   fi
-  rm -rf "$bak"
+  IX_TX_OK=1; trap - EXIT; rm -rf "$bak"
 }
 
-# 已启用节点 → ss:// SIP002 链接（password = server_key:node_key；userinfo=base64url(method:password)）
+# 已启用节点 → ss:// SIP002 链接。SIP022（AEAD-2022）要求 userinfo 不能用 base64url，
+# method 和 password（server_key:node_key）都要 percent-encode。
 ix_link_for(){
   [ -s "$IX_STATE" ] || return 1
-  local name="${1:-}" sk ck host pport h ui
+  local name="${1:-}" sk ck host pport h cred
   sk=$(ix_state get server_key) || return 1
   ck=$(ix_state nodekey "$name") || return 1
   host=$(ix_state get public_host) || return 1
   pport=$(ix_state get public_port) || return 1
   h="$host"; case "$h" in *:*) case "$h" in \[*) ;; *) h="[$h]";; esac;; esac
-  ui=$(printf '%s' "$IX_METHOD:$sk:$ck" | base64 -w0 | tr '+/' '-_' | tr -d '=')
-  printf 'ss://%s@%s:%s#%s\n' "$ui" "$h" "$pport" "$name"
+  cred=$(python3 -c 'import sys,urllib.parse as u;print(u.quote(sys.argv[1],safe="")+":"+u.quote(sys.argv[2]+":"+sys.argv[3],safe=""))' "$IX_METHOD" "$sk" "$ck")
+  printf 'ss://%s@%s:%s#%s\n' "$cred" "$h" "$pport" "$name"
 }
 
 ix_set(){
@@ -1697,27 +1717,50 @@ ix_set(){
   cfg_lock
   local ip="${1:-}" port="${2:-}" host="${3:-}" pp="${4:-}"
   [ -n "$ip" ] && [ -n "$port" ] && [ -n "$host" ] && [ -n "$pp" ] || die "用法：--ix-set 监听IP 监听端口 对外地址 对外端口"
-  python3 - "$ip" "$host" "$port" "$pp" <<'PY' || die "IX 专线参数不对（监听 IP / 地址 / 1-65535 端口）"
+  python3 - "$ip" "$host" "$port" "$pp" <<'PY' || die "IX 专线参数不对（监听 IP、对外地址不带端口、1-65535 端口）"
 import ipaddress,re,sys
 ip,host,port,pp=sys.argv[1:5]
 try: ipaddress.ip_address(ip)
 except Exception: sys.exit(1)
-if not re.fullmatch(r'[A-Za-z0-9._:-]{2,253}', host): sys.exit(1)
+ok=False
+try:
+    ipaddress.ip_address(host); ok=True
+except Exception:
+    ok = (':' not in host) and len(host)<=253 and bool(re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*', host))
+if not ok: sys.exit(1)
 if not (port.isdigit() and 1<=int(port)<=65535 and pp.isdigit() and 1<=int(pp)<=65535): sys.exit(1)
 PY
-  if ATT_CFG="$CFG" P="$port" python3 -c '
+  # 只有监听地址/端口变了才动 Xray 并重启；只改对外地址/端口只更新 ix.json（链接随之变化）
+  local old_ip="" old_port="" need_apply=1
+  if [ -s "$IX_STATE" ]; then
+    old_ip=$(ix_state get listen_ip 2>/dev/null || true)
+    old_port=$(ix_state get listen_port 2>/dev/null || true)
+    if [ "$old_ip" = "$ip" ] && [ "$old_port" = "$port" ]; then need_apply=0; fi
+  fi
+  if [ "$need_apply" = 1 ]; then
+    if ATT_CFG="$CFG" P="$port" python3 -c '
 import json,os,sys
 d=json.load(open(os.environ["ATT_CFG"])); p=int(os.environ["P"])
 sys.exit(0 if any(ib.get("tag")!="ix-ss2022" and ib.get("port")==p for ib in d.get("inbounds",[])) else 1)
 ' 2>/dev/null; then die "监听端口 $port 已被其他入站占用"; fi
-  local key=""
-  [ -s "$IX_STATE" ] || key=$(ix_genkey)
-  if [ -n "$key" ]; then
-    IXS_KEY="$key" ix_tx "设置 IX 专线入口" ix_state config "$ip" "$port" "$host" "$pp"
-  else
-    ix_tx "设置 IX 专线入口" ix_state config "$ip" "$port" "$host" "$pp"
   fi
-  ok "IX 专线入口已保存：${ip}:${port}（客户端用 ${host}:${pp}）"
+  if [ "$need_apply" = 0 ]; then
+    ix_state config "$ip" "$port" "$host" "$pp" || die "写入 ix.json 失败（原配置未改动）"
+    ok "IX 专线对外地址已更新：${host}:${pp}（监听 ${ip}:${port} 未变，Xray 无需重启）"
+    info "已启用的 ss:// 链接/二维码里的地址会跟着变，客户端需要重新导入链接"
+  else
+    local key=""
+    [ -s "$IX_STATE" ] || key=$(ix_genkey)
+    if [ -n "$key" ]; then
+      IXS_KEY="$key" ix_tx "设置 IX 专线入口" ix_state config "$ip" "$port" "$host" "$pp"
+    else
+      ix_tx "设置 IX 专线入口" ix_state config "$ip" "$port" "$host" "$pp"
+    fi
+    ok "IX 专线入口已保存：监听 ${ip}:${port}（客户端用 ${host}:${pp}）"
+    open_fw "$port" tcp || true
+    warn "专线商转发规则：把 ${host}:${pp} 的 TCP 在四层透传到 ${ip}:${port}（不要加 PROXY protocol / HTTP 转发 / TLS 终止）"
+    warn "云厂商安全组如果挡着，也要放行 ${port}/tcp"
+  fi
   info "给节点启用：--ix-enable <节点名>（已启用 $(ix_state count 2>/dev/null || echo 0) 个）"
 }
 
@@ -1938,6 +1981,8 @@ EOF
   PROBE_PORT=$(free_port)
   while [ "$PROBE_PORT" = "$STATS_API_PORT" ]; do PROBE_PORT=$(free_port); done
   stats_sync "$tmp" 1 || { rm -f "$tmp"; die "统计配置生成失败"; }
+  # 重新部署 A 端时把已有的 IX 专线入口同步回来（否则面板显示已启用、Xray 里却没有监听）
+  ix_sync_tmp "$tmp" || { rm -f "$tmp"; die "IX 专线配置同步失败"; }
 
   apply_cfg "$tmp"
   harden_service
@@ -3403,9 +3448,9 @@ PY
     die "配置自检不通过（原配置未改动）"
   fi
 
-  # 备份（删除中途失败时整体回滚）
+  # 备份（删除中途失败时整体回滚；含 ix.json）
   local dbak; dbak=$(mktemp -d) || die "无法创建备份目录（原配置未改动）"
-  local d_had_wg=0 d_had_tsb=0 d_had_tsbconf=0 d_had_tsbpeers=0
+  local d_had_wg=0 d_had_tsb=0 d_had_tsbconf=0 d_had_tsbpeers=0 d_had_ix=0
   cp -a "$CFG" "$dbak/config.json" || { rm -rf "$dbak"; die "备份 Xray 配置失败，未做任何改动"; }
   if [ -s "$WG_STATE" ]; then
     cp -a "$WG_STATE" "$dbak/wg.json" || { rm -rf "$dbak"; die "备份 wg.json 失败，未做任何改动"; }
@@ -3423,33 +3468,50 @@ PY
     cp -a "$TSB_PEERS" "$dbak/tsubasa-peers.toml" || { rm -rf "$dbak"; die "备份 tsubasa-peers.toml 失败，未做任何改动"; }
     d_had_tsbpeers=1
   fi
+  if [ -f "$IX_STATE" ]; then
+    cp -a "$IX_STATE" "$dbak/ix.json" || { rm -rf "$dbak"; die "备份 ix.json 失败，未做任何改动"; }
+    d_had_ix=1
+  fi
+
+  # 同步删掉 ix.json 里这个节点的专线用户（候选配置里的 SS 用户已被 ix_sync_tmp 去掉）
+  if [ "$d_had_ix" = 1 ] && ix_state has "$name" 2>/dev/null; then
+    if ! ix_state disable "$name" >/dev/null 2>&1; then
+      cp -a "$dbak/ix.json" "$IX_STATE" || true
+      rm -f "$tmp"; rm -rf "$dbak"
+      die "更新 IX 状态失败（原配置未改动）"
+    fi
+  fi
 
   # apply_cfg 会先 xray -test 校验，失败自动回滚
-  apply_cfg "$tmp"
+  local apply_rc=0
+  ( apply_cfg "$tmp" ) || apply_rc=$?
 
-  # 摘掉它专属的出口状态（WireGuard peer / Tsubasa 节点）；失败则把配置、状态和服务都恢复原样
+  # 摘掉它专属的出口状态（WireGuard peer / Tsubasa 节点）
   local clean_rc=0
-  case "$ptag" in
-    wgx-*)
-      if [ -s "$WG_STATE" ]; then
-        if command -v wg >/dev/null; then
-          ( wg_state del "$name" && wg_apply ) || clean_rc=$?
-        else
-          wg_state del "$name" || clean_rc=$?
-        fi
-      fi ;;
-    tsb-*)
-      if [ -s "$TSB_STATE" ]; then
-        ( tsubasa_state del "$name" && tsubasa_apply ) || clean_rc=$?
-      fi ;;
-  esac
-  if [ "$clean_rc" != 0 ]; then
+  if [ "$apply_rc" = 0 ]; then
+    case "$ptag" in
+      wgx-*)
+        if [ -s "$WG_STATE" ]; then
+          if command -v wg >/dev/null; then
+            ( wg_state del "$name" && wg_apply ) || clean_rc=$?
+          else
+            wg_state del "$name" || clean_rc=$?
+          fi
+        fi ;;
+      tsb-*)
+        if [ -s "$TSB_STATE" ]; then
+          ( tsubasa_state del "$name" && tsubasa_apply ) || clean_rc=$?
+        fi ;;
+    esac
+  fi
+  if [ "$apply_rc" != 0 ] || [ "$clean_rc" != 0 ]; then
     local drb=1
     cp -a "$dbak/config.json" "$CFG" || drb=0
     if [ "$d_had_wg" = 1 ]; then cp -a "$dbak/wg.json" "$WG_STATE" || drb=0; fi
     if [ "$d_had_tsb" = 1 ]; then cp -a "$dbak/tsubasa.json" "$TSB_STATE" || drb=0; fi
     if [ "$d_had_tsbconf" = 1 ]; then cp -a "$dbak/tsubasa-server.toml" "$TSB_CONF" || drb=0; fi
     if [ "$d_had_tsbpeers" = 1 ]; then cp -a "$dbak/tsubasa-peers.toml" "$TSB_PEERS" || drb=0; fi
+    if [ "$d_had_ix" = 1 ]; then cp -a "$dbak/ix.json" "$IX_STATE" || drb=0; fi
     systemctl restart "$SVC" || drb=0
     if [ "$d_had_wg" = 1 ] && command -v wg >/dev/null; then ( wg_apply ) || drb=0; fi
     if [ "$d_had_tsb" = 1 ] && [ -s "$TSB_STATE" ]; then ( tsubasa_apply ) || drb=0; fi
@@ -3457,9 +3519,6 @@ PY
     if [ "$drb" = 1 ]; then die "删除节点失败，已回滚到变更前（原配置未改动）"; else die "删除节点失败，回滚未完全成功，请跑一次 --check"; fi
   fi
   rm -rf "$dbak"
-  if [ -s "$IX_STATE" ] && ix_state has "$name" 2>/dev/null; then
-    ix_state disable "$name" >/dev/null 2>&1 || warn "ix.json 里 $name 的专线记录清理失败，请跑一次 --ix-disable $name"
-  fi
   ok "节点 $name 及其出口绑定已删除（已备份原配置到 $CFG.bak-*）"
   echo
   info "剩下的节点："
@@ -4731,7 +4790,7 @@ function qrSet(id,t){try{const u=qrPng(t);$(id).src=u;$(id+"d").href=u}catch(e){
 function showRes(j,title){sshPollGen++;$("dResH").textContent=title;const nm=j.name||"node",ok=String(j.link||"").startsWith("vless://"),su=j.sub_token?location.origin+P+"/sub/"+encodeURIComponent(j.sub_token):"",ix=j.ix_link||"",ixsu=j.ix_sub_token?location.origin+P+"/ixsub/"+encodeURIComponent(j.ix_sub_token):"";
 $("resB").innerHTML=`<label>节点链接（导入后核对 flow=xtls-rprx-vision）</label><div class="copy"><span class="mono" id="rL"></span><button class="btn s" type="button" id="cL">复制</button></div>
 ${su?`<label>订阅链接（客户端里「添加订阅 / 从 URL 导入」）</label><div class="copy"><span class="mono" id="rS"></span><button class="btn s" type="button" id="cS">复制</button></div>`:""}
-${ix?`<label>IX 专线链接（Shadowsocks 2022，仅 TCP；密码为 服务端密钥:节点密钥）</label><div class="copy"><span class="mono" id="rX"></span><button class="btn s" type="button" id="cX">复制</button></div>`:""}
+${ix?`<label>IX 专线链接（Shadowsocks 2022，仅 TCP；导入后请关闭 UDP 开关；密码为 服务端密钥:节点密钥）</label><div class="copy"><span class="mono" id="rX"></span><button class="btn s" type="button" id="cX">复制</button></div>`:""}
 ${ixsu?`<label>IX 专线订阅（专线专用；旧订阅不变）</label><div class="copy"><span class="mono" id="rY"></span><button class="btn s" type="button" id="cY">复制</button></div>`:""}
 ${(ok||ix)?`<div class="qrs">${ok?qrFig("qL","节点链接二维码",nm+"-节点.png"):""}${ok&&su?qrFig("qS","订阅链接二维码",nm+"-订阅.png"):""}${ix?qrFig("qX","IX 专线二维码",nm+"-IX.png"):""}${ixsu?qrFig("qY","IX 专线订阅二维码",nm+"-IX订阅.png"):""}</div>`:""}
 <label>到这个节点的出口机（B）上执行</label><div class="copy"><span class="mono" id="rC"></span><button class="btn s" type="button" id="cC">复制</button></div>

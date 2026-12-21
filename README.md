@@ -206,7 +206,11 @@ bash install.sh --ix-link LA01       # 输出该节点的 ss:// 链接（SIP002�
 bash install.sh --ix-status          # 查看配置与已启用节点
 ```
 
-网页面板：顶部「IX 专线」按钮配置监听地址/端口与对外地址/端口；节点卡片上有「启用 IX 专线 / 停用 IX 专线」；「查看链接 / 出口命令」里对已启用的节点会多出 `ss://` 链接、专线订阅、二维码（旧的 vless 链接/订阅/二维码仍在）。专线订阅端点 `/ixsub/<token>`，与旧 `/sub/<token>` 分开。
+网页面板：顶部「IX 专线」按钮配置监听地址/端口与对外地址/端口；节点卡片上有「启用 IX 专线 / 停用 IX 专线」；「查看链接 / 出口命令」里对已启用的节点会多出 `ss://` 链接、专线订阅、二维码（旧的 vless 链接/订阅/二维码仍在）。专线订阅端点 `/ixsub/<token>`，与旧 `/sub/<token>` 分开。只改对外地址/端口不会重启 Xray（只有监听 IP/端口变化才重建入站并重启）；改监听时会尝试用本机防火墙放行端口，并提示在专线商侧配置 TCP 四层转发（不要 PROXY protocol / HTTP / TLS 终止）。
+
+`ss://` 链接按 SIP022 生成（AEAD-2022 不允许把 userinfo 整体 base64url）：`method:percent-encoded(server_key:node_key)`。客户端导入后请关闭该节点的 UDP（专线只承载 TCP），部分客户端默认开启 UDP。
+
+从开发分支或固定提交安装 A 端时，请同时设置 `ATT_RAW_URL=<该分支/提交的 install.sh URL>`（例如 `ATT_RAW_URL=https://raw.githubusercontent.com/dabao9037/att-tunnel/feat/ix-ss2022/install.sh`）：面板的脚本副本、生成的落地机命令和面板升级都按这个来源走；不设置时默认用 `main`，与当前脚本版本不一致时面板会拒绝管理节点。merged 到 main 之后无需设置。
 
 细节：配置在 `/etc/att-tunnel/ix.json`（0600），服务端密钥只生成一次并保持不变；每个节点启用时单独生成 32 字节密钥（`openssl rand -base64 32`）；最后一个用户停用后整个 `ix-ss2022` 入站、拒绝规则和 `ix-block` 出站会被删掉（Xray 的 shadowsocks 入站在 clients 为空时会进入单用户模式，必须删掉）。`validate_cfg` 会检查每个 SS 用户都有对应节点且出口 1:1、拒绝规则在所有节点规则之后、端口不与其他入站冲突。增删/启停都备份 `config.json` 和 `ix.json`，`xray -test` 通过才 apply，失败自动回滚。专线商若限制代理用途/加密流量，需按合同确认。
 
