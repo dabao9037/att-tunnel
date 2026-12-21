@@ -299,7 +299,7 @@ PY
 # node_host_of NAME：返回该节点的对外地址；没有就回退 A_IP
 node_host_of(){
   local n="$1" h
-  h=$(node_hosts_tsv 2>/dev/null | awk -F'\t' -v k="$n" '$1==k{print $2; exit}')
+  h=$(node_hosts_tsv 2>/dev/null | awk -F'\t' -v k="$n" '($1 "")==(k ""){print $2; exit}')
   printf '%s' "${h:-$A_IP}"
 }
 
@@ -346,7 +346,7 @@ write_unit(){
   if grep -q 'tsb-' "$CFG" 2>/dev/null; then
     wg_after="$wg_after"$'\nAfter=att-tsubasa.service\nWants=att-tsubasa.service'
   fi
-  cat > "/etc/systemd/system/$SVC.service" <<EOF
+  cat > "/etc/systemd/system/$SVC.service" <<EOF || die "写 systemd 单元文件失败"
 [Unit]
 Description=att-tunnel (Xray VLESS Reverse)
 After=network-online.target$wg_after
@@ -364,7 +364,7 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 EOF
-  systemctl daemon-reload
+  systemctl daemon-reload || die "systemctl daemon-reload 失败"
 }
 
 # 访问日志：目录 + 轮转。copytruncate 避免轮转时重启 xray 断连接。
@@ -395,28 +395,44 @@ LOGROTATE
 # 原子写入 + 配置校验，失败自动还原
 apply_cfg(){
   local new="$1"
-  mkdir -p "$CFG_DIR"
+  mkdir -p "$CFG_DIR" || die "无法创建 $CFG_DIR"
   ensure_access_log
+  local bakcfg=""
   if [ -f "$CFG" ]; then
-    cp "$CFG" "$CFG.bak-$(date +%Y%m%d%H%M%S)"
+    bakcfg="$CFG.bak-$(date +%Y%m%d%H%M%S)"
+    cp "$CFG" "$bakcfg" || die "备份原配置失败（原配置未改动）"
   fi
   "$XRAY_BIN" -test -config "$new" >/dev/null 2>&1 || {
     echo "--- 配置校验输出 ---"; "$XRAY_BIN" -test -config "$new" 2>&1 | tail -5
     die "配置校验未通过，已保留原配置"
   }
-  mv "$new" "$CFG"
-  chmod 600 "$CFG"
-  chown root:root "$CFG"
-  write_unit
+  # 不要依赖 set -e：apply_cfg 可能在 if/|| 条件上下文里被调用（那时 bash 会忽略 set -e）
+  mv "$new" "$CFG" || die "替换 Xray 配置失败（原配置保留）"
+  if ! chmod 600 "$CFG" || ! chown root:root "$CFG" || ! write_unit; then
+    if [ -n "$bakcfg" ]; then cp "$bakcfg" "$CFG" || true; fi
+    systemctl restart "$SVC" >/dev/null 2>&1 || true
+    die "写入配置后收尾失败，已回滚"
+  fi
   systemctl enable "$SVC" >/dev/null 2>&1 || true
-  systemctl restart "$SVC"
-  sleep 2
-  systemctl is-active --quiet "$SVC" || {
-    local bak; bak=$(ls -t "$CFG".bak-* 2>/dev/null | sed -n 1p)
-    [ -n "$bak" ] && { cp "$bak" "$CFG"; systemctl restart "$SVC"; }
+  local rb_ok=1
+  if ! systemctl restart "$SVC"; then
+    if [ -n "$bakcfg" ]; then
+      cp "$bakcfg" "$CFG" || rb_ok=0
+      systemctl restart "$SVC" || rb_ok=0
+    fi
     echo "--- 服务日志 ---"; journalctl -u "$SVC" -n 15 --no-pager 2>&1 | tail -10
-    die "启动失败，已回滚"
-  }
+    if [ "$rb_ok" = 1 ]; then die "启动失败，已回滚"; else die "启动失败，回滚也失败，请检查 $SVC"; fi
+  fi
+  sleep 2
+  if ! systemctl is-active --quiet "$SVC"; then
+    rb_ok=1
+    if [ -n "$bakcfg" ]; then
+      cp "$bakcfg" "$CFG" || rb_ok=0
+      systemctl restart "$SVC" || rb_ok=0
+    fi
+    echo "--- 服务日志 ---"; journalctl -u "$SVC" -n 15 --no-pager 2>&1 | tail -10
+    if [ "$rb_ok" = 1 ]; then die "启动失败，已回滚"; else die "启动失败，回滚也失败，请检查 $SVC"; fi
+  fi
   ok "配置已生效，$SVC 运行中（独立服务，未动你现有 xray）"
 }
 
@@ -1135,7 +1151,8 @@ if act=='init':
 elif act=='alloc':
     # 给 NAME 挑隧道 IP；不在保留列表里的残留 peer（加节点中途失败留下的）不占位
     d=load(); name=a[1]; keep=set(a[2:])
-    if {n for n in d['peers'] if n!=name} and not keep: sys.exit('EMPTYKEEP')
+    others={n for n in d['peers'] if n!=name}
+    if others and not (others & keep): sys.exit('EMPTYKEEP')
     used={p['ip'] for n,p in d['peers'].items() if n in keep and n!=name}
     for i in range(2,255):
         ip='%s.%d'%(d['net'],i)
@@ -1145,7 +1162,8 @@ elif act=='alloc':
         sys.exit('FULL')
 elif act=='put':
     d=load(); name,ip=a[1],a[2]; keep=set(a[3:])|{name}
-    if {n for n in d['peers'] if n!=name} and len(keep) <= 1: sys.exit('EMPTYKEEP')
+    others={n for n in d['peers'] if n!=name}
+    if others and not (others & keep): sys.exit('EMPTYKEEP')
     d['peers']={n:p for n,p in d['peers'].items() if n in keep}
     d['peers'][name]={'ip':ip,'xport':int(E('WGP_XPORT')),'priv':E('WGP_PRIV'),'pub':E('WGP_PUB'),
                       'psk':E('WGP_PSK'),'uuid':E('WGP_UUID')}
@@ -1216,6 +1234,7 @@ print_wg_cmd(){
   local name="$1"
   # shellcheck disable=SC1090
   source "$STATE/a.env"
+  RAW_URL="${ATT_RAW_URL:-$RAW_URL}"
   [ -s "$WG_STATE" ] || die "本机还没有 WireGuard 节点"
   local ip; ip=$(wg_state get "$name" ip) || die "WireGuard 里没有节点 $name 的记录（跑菜单 8 自检）"
   local token
@@ -1233,12 +1252,14 @@ print_wg_cmd(){
 
 # 落地机从 WireGuard 改回 VLESS 反向：只停/移走 att-tunnel 自己的 attwg，不碰别的 wg 接口
 wg_b_off(){
+  # 先摘掉 att-tunnel 对 attwg 的 BindsTo 依赖，免得停 wg-quick 时把（已切到新模式的）att-tunnel 一起带停
+  rm -f "$WG_DROPIN"
+  systemctl daemon-reload >/dev/null 2>&1 || true
   if [ -f "$WG_CONF" ] && grep -q '^# att-tunnel' "$WG_CONF" 2>/dev/null; then
     systemctl disable --now "wg-quick@$WG_IF" >/dev/null 2>&1 || true
     mv "$WG_CONF" "$WG_CONF.bak-$(date +%Y%m%d%H%M%S)"
     ok "已停用本机原来的 WireGuard 出口（$WG_IF）"
   fi
-  rm -f "$WG_DROPIN"
 }
 
 # ================= Tsubasa 出口（可选，加节点时逐个选） =================
@@ -1304,7 +1325,8 @@ if act=='init':
     save({'port':int(a[1]),'net':a[2],'tun_mtu':int(a[3]),'nodes':{}})
 elif act=='alloc':
     d=load(); name=a[1]; keep=set(a[2:])
-    if {n for n in d['nodes'] if n!=name} and not keep: sys.exit('EMPTYKEEP')
+    others={n for n in d['nodes'] if n!=name}
+    if others and not (others & keep): sys.exit('EMPTYKEEP')
     used={p['ip'] for n,p in d['nodes'].items() if n in keep and n!=name}
     if len(used) >= 64: sys.exit('FULL')
     for i in range(2,66):
@@ -1313,9 +1335,10 @@ elif act=='alloc':
     else: sys.exit('FULL')
 elif act=='put':
     d=load(); name,ip=a[1],a[2]; keep=set(a[3:])|{name}
-    if {n for n in d['nodes'] if n!=name} and len(keep) <= 1: sys.exit('EMPTYKEEP')
-    if len(keep) > 64: sys.exit('TOOMANY')
+    others={n for n in d['nodes'] if n!=name}
+    if others and not (others & keep): sys.exit('EMPTYKEEP')
     d['nodes']={n:p for n,p in d['nodes'].items() if n in keep}
+    if len(d['nodes']) >= 64 and name not in d['nodes']: sys.exit('TOOMANY')
     d['nodes'][name]={'ip':ip,'xport':int(E('TSBP_XPORT')),'password':E('TSBP_PASS'),'uuid':E('TSBP_UUID')}
     if len(d['nodes']) > 64: sys.exit('TOOMANY')
     save(d)
@@ -1440,7 +1463,10 @@ UNIT
 # A 端：第一次加 Tsubasa 节点时初始化（随机 UDP 口 + 隧道网段），之后只确保服务在
 tsubasa_server_ensure(){
   tsubasa_install
-  if [ ! -s "$TSB_STATE" ]; then
+  local tcount=0
+  [ -s "$TSB_STATE" ] && tcount=$(tsubasa_state count 2>/dev/null || echo 0)
+  # 0 个节点的状态（首次添加失败留下的）视为未初始化：按当前 ATT_TSB_PORT/NET/MTU 重新 init
+  if [ ! -s "$TSB_STATE" ] || [ "${tcount:-0}" = 0 ]; then
     local port="${ATT_TSB_PORT:-}" net="${ATT_TSB_NET:-10.99.0}" mtu="${ATT_TSB_TUN_MTU:-1380}"
     [ -n "$port" ] || port=$(free_udp_port)
     [[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "ATT_TSB_PORT 不对：$port"
@@ -1459,6 +1485,7 @@ print_tsb_cmd(){
   local name="$1"
   # shellcheck disable=SC1090
   source "$STATE/a.env"
+  RAW_URL="${ATT_RAW_URL:-$RAW_URL}"
   [ -s "$TSB_STATE" ] || die "本机还没有 Tsubasa 节点"
   local ip; ip=$(tsubasa_state get "$name" ip) || die "Tsubasa 里没有节点 $name 的记录（跑菜单 8 自检）"
   local token
@@ -1475,6 +1502,9 @@ print_tsb_cmd(){
 
 # 落地机从 Tsubasa 换回别的模式：只停 att-tunnel 生成的 Tsubasa 客户端
 tsubasa_b_off(){
+  # 先摘掉 att-tunnel 对 att-tsubasa 的 BindsTo 依赖，再停服务
+  rm -f "$TSB_DROPIN"
+  systemctl daemon-reload >/dev/null 2>&1 || true
   if [ -f "/etc/systemd/system/$TSB_SVC.service" ] && grep -q "$TSB_CLIENT_CONF" "/etc/systemd/system/$TSB_SVC.service" 2>/dev/null; then
     systemctl disable --now "$TSB_SVC" >/dev/null 2>&1 || true
     rm -f "/etc/systemd/system/$TSB_SVC.service"
@@ -1484,7 +1514,7 @@ tsubasa_b_off(){
   fi
   systemctl disable --now "$TSB_PING" >/dev/null 2>&1 || true
   rm -f "/etc/systemd/system/$TSB_PING.service" "/etc/systemd/system/$TSB_PING.timer" "$STATE/tsubasa-register.py"
-  rm -f "$TSB_DROPIN"
+  systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
 # ================= 服务器 A：用户入口 + portal =================
@@ -1685,6 +1715,9 @@ REVERSE_STYLE=$REVERSE_STYLE
 STATS_API_PORT=$STATS_API_PORT
 PROBE_PORT=$PROBE_PORT
 EOF
+  if [ -n "${RAW_EXPLICIT:-}" ]; then
+    printf 'ATT_RAW_URL=%s\n' "$RAW_URL" >> "$STATE/a.env"
+  fi
   chmod 600 "$STATE/a.env"
   set_fq_flow_limit
 
@@ -1752,10 +1785,6 @@ deploy_b(){
     warn "A 端 reverse 语法是 $tstyle，本机是 $REVERSE_STYLE —— 两端 Xray 版本不一致"
     die "请在 A 端用同一版脚本重跑菜单 1，拿到新 token 再回来"
   fi
-
-  # 所有校验都过了，才停掉这台机器原来的出口（WireGuard / Tsubasa）
-  wg_b_off
-  tsubasa_b_off
 
   info "将主动拨向 A: $aip:$rport（reverse 语法 $REVERSE_STYLE）"
 
@@ -1845,6 +1874,9 @@ EOF
   fi
 
   apply_cfg "$tmp"
+  # 新出口配置已生效，再停掉旧的 WireGuard / Tsubasa 出口
+  wg_b_off
+  tsubasa_b_off
   harden_service
   tune_tcp
 
@@ -1891,6 +1923,10 @@ deploy_wg_b(){
   local token="${1:-}"
   [ -n "$token" ] || die "缺少 token，请用 A 端输出的完整命令"
   [ -f "$STATE/a.env" ] && die "本机是 A 端（入口机），不能同时当落地机"
+  local old_kind="reverse"
+  if [ -f "$STATE/b.env" ]; then
+    old_kind=$(sed -n 's/^KIND=//p' "$STATE/b.env" | sed -n 1p); [ -n "$old_kind" ] || old_kind=reverse
+  fi
   local dec ver aip wport apub bpriv psk bip ain xport uuid wg_mtu wg_keepalive _extra
   dec=$(printf '%s' "$token" | base64 -d 2>/dev/null) || die "token 解析失败"
   IFS='|' read -r ver aip wport apub bpriv psk bip ain xport uuid wg_mtu wg_keepalive _extra <<<"$dec"
@@ -1919,8 +1955,6 @@ deploy_wg_b(){
   if [ -f "$WG_CONF" ] && ! grep -q '^# att-tunnel' "$WG_CONF"; then
     die "$WG_CONF 已存在且不是 att-tunnel 生成的，没动它"
   fi
-  # 校验都过了才停这台机器原来的 Tsubasa 出口
-  tsubasa_b_off
   info "将用 WireGuard 主动拨向 A: $aip:$wport/udp（本机隧道 IP $bip）"
   local ep="$aip"; [[ "$aip" == *:* ]] && ep="[$aip]"
   local wtmp; wtmp=$(mktemp)
@@ -1940,9 +1974,14 @@ PersistentKeepalive = $wg_keepalive
 EOF
   install -m 600 "$wtmp" "$WG_CONF"; rm -f "$wtmp"
   systemctl enable "wg-quick@$WG_IF" >/dev/null 2>&1 || true
-  systemctl restart "wg-quick@$WG_IF" || {
+  if ! systemctl restart "wg-quick@$WG_IF"; then
     journalctl -u "wg-quick@$WG_IF" -n 10 --no-pager 2>&1 | tail -8
-    die "WireGuard 接口 $WG_IF 起不来"; }
+    if [ "$old_kind" != wg ]; then
+      systemctl disable --now "wg-quick@$WG_IF" >/dev/null 2>&1 || true
+      rm -f "$WG_CONF"
+    fi
+    die "WireGuard 接口 $WG_IF 起不来（旧出口未改动）"
+  fi
   # Xray 要听在隧道 IP 上：开机时必须等 attwg 起来再启动
   mkdir -p "$(dirname "$WG_DROPIN")"
   printf '[Unit]\nBindsTo=wg-quick@%s.service\nAfter=wg-quick@%s.service\nWants=wg-quick@%s.service\n' "$WG_IF" "$WG_IF" "$WG_IF" > "$WG_DROPIN"
@@ -1976,7 +2015,19 @@ EOF
   ]
 }
 EOF
-  apply_cfg "$tmp"
+  if ! ( apply_cfg "$tmp" ); then
+    # 新出口没换成：先摘掉 att-tunnel 对 attwg 的 BindsTo，再清掉刚起的 WireGuard 侧东西；
+    # 旧出口（如果有）原样
+    rm -f "$WG_DROPIN"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$old_kind" != wg ]; then
+      systemctl disable --now "wg-quick@$WG_IF" >/dev/null 2>&1 || true
+      rm -f "$WG_CONF"
+    fi
+    die "切换 WireGuard 失败，已回退（旧出口未改动）"
+  fi
+  # 新出口已生效，再停掉旧的 Tsubasa 出口
+  tsubasa_b_off
   tune_tcp
   # INPUT 默认 DROP 的机器：放行从隧道进来的这一个端口（只认 attwg 接口，公网照样扫不到）
   if command -v iptables >/dev/null 2>&1 && { iptables -L INPUT -n 2>/dev/null | sed -n 1p | grep -q 'policy DROP' \
@@ -2019,6 +2070,10 @@ deploy_tsubasa_b(){
   local token="${1:-}"
   [ -n "$token" ] || die "缺少 token，请用 A 端输出的完整命令"
   [ -f "$STATE/a.env" ] && die "本机是 A 端（入口机），不能同时当落地机"
+  local old_kind="reverse"
+  if [ -f "$STATE/b.env" ]; then
+    old_kind=$(sed -n 's/^KIND=//p' "$STATE/b.env" | sed -n 1p); [ -n "$old_kind" ] || old_kind=reverse
+  fi
   local dec ver aip wport bip xport uuid bpass bmtu _extra
   dec=$(printf '%s' "$token" | base64 -d 2>/dev/null) || die "token 解析失败"
   IFS='|' read -r ver aip wport bip xport uuid bpass bmtu _extra <<<"$dec"
@@ -2042,7 +2097,6 @@ deploy_tsubasa_b(){
 
   install_deps; install_xray; tsubasa_install
   info "Tsubasa 将主动拨向 A: $aip:$wport/udp（本机隧道 IP $bip/24）"
-  wg_b_off
 
   local ep="$aip"; [[ "$aip" == *:* ]] && ep="[$aip]"
   local ctmp; ctmp=$(mktemp)
@@ -2082,10 +2136,15 @@ WantedBy=multi-user.target
 UNIT
   systemctl daemon-reload
   systemctl enable "$TSB_SVC" >/dev/null 2>&1 || true
-  systemctl restart "$TSB_SVC" || {
+  if ! systemctl restart "$TSB_SVC"; then
     journalctl -u "$TSB_SVC" -n 20 --no-pager 2>&1 | tail -12
-    die "Tsubasa 客户端（$TSB_SVC）起不来"
-  }
+    if [ "$old_kind" != tsubasa ]; then
+      systemctl disable --now "$TSB_SVC" >/dev/null 2>&1 || true
+      rm -f "$TSB_CLIENT_CONF" "/etc/systemd/system/$TSB_SVC.service"
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    die "Tsubasa 客户端（$TSB_SVC）起不来（旧出口未改动）"
+  fi
   local i ready=0
   for i in $(seq 1 40); do
     ip addr show dev "$TSB_IF" 2>/dev/null | grep -q "inet $bip/" && { ready=1; break; }
@@ -2122,29 +2181,9 @@ UNIT
   ]
 }
 EOF
-  # att-tunnel（B 端 Xray）要等 Tsubasa 隧道起来再起
-  mkdir -p "$(dirname "$TSB_DROPIN")"
-  printf '[Unit]\nBindsTo=%s.service\nAfter=%s.service\nWants=%s.service\n' "$TSB_SVC" "$TSB_SVC" "$TSB_SVC" > "$TSB_DROPIN"
-  systemctl daemon-reload
-  apply_cfg "$tmp"
-  tune_tcp
-
-  if command -v iptables >/dev/null 2>&1 && { iptables -L INPUT -n 2>/dev/null | sed -n 1p | grep -q 'policy DROP' \
-       || iptables -L INPUT -n 2>/dev/null | grep -qE '^(DROP|REJECT)'; }; then
-    iptables -C INPUT -i "$TSB_IF" -p tcp --dport "$xport" -j ACCEPT 2>/dev/null \
-      || iptables -I INPUT 1 -i "$TSB_IF" -p tcp --dport "$xport" -j ACCEPT 2>/dev/null || true
-    if command -v netfilter-persistent >/dev/null 2>&1; then netfilter-persistent save >/dev/null 2>&1 || true
-    elif [ -d /etc/iptables ]; then iptables-save > /etc/iptables/rules.v4 2>/dev/null || true; fi
-  fi
-
+  # 注册服务与防火墙先就位：它们只依赖 att-tsubasa 隧道，不依赖 Xray 配置；
+  # 放在 apply_cfg 之前，失败时旧出口（WireGuard）还完全没被动过。
   mkdir -p "$STATE"
-  printf 'ROLE=B\nKIND=tsubasa\nA_IP=%s\nTSB_PORT=%s\nTUN_IP=%s\n' "$aip" "$wport" "$bip" > "$STATE/b.env"
-  chmod 600 "$STATE/b.env"
-
-  # Tsubasa 的 server 在 multi 模式下靠客户端先发包来学习「隧道 IP → 会话」的对应关系
-  # （它只保证回包方向）；att-tunnel 的流量是 A → B，所以 B 要定期往 A 的隧道地址发一个小包，
-  # 把自己的隧道 IP 注册上去。做成常驻小进程：绑定本机隧道 IP 作源地址，每 4 秒发一次 UDP/9；
-  # att-tun 不存在时 bind 失败就跳过（不会从物理网卡发出去）。
   cat > "$STATE/tsubasa-register.py" <<'PY'
 #!/usr/bin/env python3
 # att-tunnel: 让 Tsubasa multi server 记住本机隧道 IP（它只从客户端先发出的包里学习）
@@ -2178,14 +2217,54 @@ RestartSec=2
 WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
-  systemctl enable "$TSB_PING" >/dev/null 2>&1 || {
+  if ! systemctl enable "$TSB_PING" >/dev/null 2>&1; then
     journalctl -u "$TSB_PING" -n 10 --no-pager 2>&1 | tail -6
-    die "启用 Tsubasa 注册服务（$TSB_PING）失败"
-  }
-  systemctl restart "$TSB_PING" || {
+    if [ "$old_kind" != tsubasa ]; then
+      systemctl disable --now "$TSB_PING" "$TSB_SVC" >/dev/null 2>&1 || true
+      rm -f "/etc/systemd/system/$TSB_PING.service" "$STATE/tsubasa-register.py" "/etc/systemd/system/$TSB_SVC.service" "$TSB_CLIENT_CONF"
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    die "启用 Tsubasa 注册服务（$TSB_PING）失败（旧出口未改动）"
+  fi
+  if ! systemctl restart "$TSB_PING"; then
     journalctl -u "$TSB_PING" -n 10 --no-pager 2>&1 | tail -6
-    die "Tsubasa 注册服务（$TSB_PING）起不来"
-  }
+    if [ "$old_kind" != tsubasa ]; then
+      systemctl disable --now "$TSB_PING" "$TSB_SVC" >/dev/null 2>&1 || true
+      rm -f "/etc/systemd/system/$TSB_PING.service" "$STATE/tsubasa-register.py" "/etc/systemd/system/$TSB_SVC.service" "$TSB_CLIENT_CONF"
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    die "Tsubasa 注册服务（$TSB_PING）起不来（旧出口未改动）"
+  fi
+
+  if command -v iptables >/dev/null 2>&1 && { iptables -L INPUT -n 2>/dev/null | sed -n 1p | grep -q 'policy DROP' \
+       || iptables -L INPUT -n 2>/dev/null | grep -qE '^(DROP|REJECT)'; }; then
+    iptables -C INPUT -i "$TSB_IF" -p tcp --dport "$xport" -j ACCEPT 2>/dev/null \
+      || iptables -I INPUT 1 -i "$TSB_IF" -p tcp --dport "$xport" -j ACCEPT 2>/dev/null || true
+    if command -v netfilter-persistent >/dev/null 2>&1; then netfilter-persistent save >/dev/null 2>&1 || true
+    elif [ -d /etc/iptables ]; then iptables-save > /etc/iptables/rules.v4 2>/dev/null || true; fi
+  fi
+
+  # att-tunnel（B 端 Xray）要等 Tsubasa 隧道起来再起
+  mkdir -p "$(dirname "$TSB_DROPIN")"
+  printf '[Unit]\nBindsTo=%s.service\nAfter=%s.service\nWants=%s.service\n' "$TSB_SVC" "$TSB_SVC" "$TSB_SVC" > "$TSB_DROPIN"
+  systemctl daemon-reload
+  if ! ( apply_cfg "$tmp" ); then
+    # 新出口没换成：先摘掉 att-tunnel 对 att-tsubasa 的 BindsTo，再清掉刚起的 Tsubasa 侧东西；
+    # 旧出口（如果有）原样
+    rm -f "$TSB_DROPIN"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$old_kind" != tsubasa ]; then
+      systemctl disable --now "$TSB_PING" "$TSB_SVC" >/dev/null 2>&1 || true
+      rm -f "/etc/systemd/system/$TSB_PING.service" "$STATE/tsubasa-register.py" "/etc/systemd/system/$TSB_SVC.service" "$TSB_CLIENT_CONF"
+    fi
+    die "切换 Tsubasa 失败，已回退（旧出口未改动）"
+  fi
+  # 新出口已生效，再停掉旧的 WireGuard 出口
+  wg_b_off
+  tune_tcp
+  mkdir -p "$STATE"
+  printf 'ROLE=B\nKIND=tsubasa\nA_IP=%s\nTSB_PORT=%s\nTUN_IP=%s\n' "$aip" "$wport" "$bip" > "$STATE/b.env" || warn "写 b.env 失败"
+  chmod 600 "$STATE/b.env" 2>/dev/null || true
 
   echo
   echo "${BLD}=========== 落地机（Tsubasa 出口）部署完成 ===========${RST}"
@@ -2408,7 +2487,7 @@ PY
     local p
     while read -r p; do
       [ -z "$p" ] && continue
-      echo "    $p <- $(list_exits | awk -F'\t' -v t="$p" '$2==t{printf "%s ", $1}')"
+      echo "    $p <- $(list_exits | awk -F'\t' -v t="$p" '($2 "")==(t ""){printf "%s ", $1}')"
     done <<< "$shared"
     warn "这些节点出口 IP 相同。想让它们各走自己的出口机："
     warn "  先删掉多余的（菜单 7），再用菜单 5 每个重新加一台出口机"
@@ -2492,7 +2571,7 @@ show_links(){
     fi
     # 每个节点标注它的专属出口（1:1）
     local ptag tip=""
-    ptag=$(printf '%s\n' "$rows" | awk -F'\t' -v k="$n" '$1==k{print $2}')
+    ptag=$(printf '%s\n' "$rows" | awk -F'\t' -v k="$n" '($1 "")==(k ""){print $2}')
     if [ -z "$ptag" ]; then
       tip="  ${RED}未绑定出口机（流量会从 A 出网，泄露 A 的 IP）${RST}"
     else
@@ -2539,6 +2618,7 @@ print_b_cmd(){
   local buuid="$1" name="${2:-}"
   # shellcheck disable=SC1090
   source "$STATE/a.env"
+  RAW_URL="${ATT_RAW_URL:-$RAW_URL}"
   refresh_ip
   local token
   token=$(printf '%s|%s|%s|%s|%s' "$A_IP" "$REVERSE_PORT" "$buuid" "${VLESS_ENC:-none}" "${REVERSE_STYLE:-new}" | base64 -w0)
@@ -2741,11 +2821,24 @@ PY
     # 先写 Tsubasa 状态并起服务（此时 peers 非空），再 apply_cfg；
     # 否则 Xray 单元 Wants=att-tsubasa 会在 peers 为空时拉起服务，tsubasa-tun 启动即 Fatal。
     # 任一步失败都要把 xray 配置、tsubasa 状态、server/peers 配置恢复原样。
-    local bak; bak=$(mktemp -d)
-    [ -f "$CFG" ] && cp -a "$CFG" "$bak/config.json" || true
-    [ -f "$TSB_STATE" ] && cp -a "$TSB_STATE" "$bak/tsubasa.json" || true
-    [ -f "$TSB_CONF" ] && cp -a "$TSB_CONF" "$bak/tsubasa-server.toml" || true
-    [ -f "$TSB_PEERS" ] && cp -a "$TSB_PEERS" "$bak/tsubasa-peers.toml" || true
+    local bak; bak=$(mktemp -d) || die "无法创建备份目录（原配置未改动）"
+    local had_cfg=0 had_state=0 had_conf=0 had_peers=0
+    if [ -f "$CFG" ]; then
+      cp -a "$CFG" "$bak/config.json" || { rm -rf "$bak"; die "备份 Xray 配置失败，未做任何改动"; }
+      had_cfg=1
+    fi
+    if [ -f "$TSB_STATE" ]; then
+      cp -a "$TSB_STATE" "$bak/tsubasa.json" || { rm -rf "$bak"; die "备份 tsubasa.json 失败，未做任何改动"; }
+      had_state=1
+    fi
+    if [ -f "$TSB_CONF" ]; then
+      cp -a "$TSB_CONF" "$bak/tsubasa-server.toml" || { rm -rf "$bak"; die "备份 tsubasa-server.toml 失败，未做任何改动"; }
+      had_conf=1
+    fi
+    if [ -f "$TSB_PEERS" ]; then
+      cp -a "$TSB_PEERS" "$bak/tsubasa-peers.toml" || { rm -rf "$bak"; die "备份 tsubasa-peers.toml 失败，未做任何改动"; }
+      had_peers=1
+    fi
     local tb_fail=0
     if ! ( TSBP_XPORT="$wgx" TSBP_UUID="$buuid" TSBP_PASS="$tsbpass" \
              tsubasa_state put "$name" "$tsbip" $keep && tsubasa_apply ); then
@@ -2757,16 +2850,16 @@ PY
     if [ "$tb_fail" = 1 ]; then
       rm -f "$tmp"
       local rb_ok=1
-      if [ -f "$bak/config.json" ]; then cp -a "$bak/config.json" "$CFG" || rb_ok=0; fi
-      if [ -f "$bak/tsubasa.json" ]; then cp -a "$bak/tsubasa.json" "$TSB_STATE" || rb_ok=0
+      if [ "$had_cfg" = 1 ]; then cp -a "$bak/config.json" "$CFG" || rb_ok=0; fi
+      if [ "$had_state" = 1 ]; then cp -a "$bak/tsubasa.json" "$TSB_STATE" || rb_ok=0
       else rm -f "$TSB_STATE" || rb_ok=0; fi
-      if [ -f "$bak/tsubasa-server.toml" ]; then cp -a "$bak/tsubasa-server.toml" "$TSB_CONF" || rb_ok=0
+      if [ "$had_conf" = 1 ]; then cp -a "$bak/tsubasa-server.toml" "$TSB_CONF" || rb_ok=0
       else rm -f "$TSB_CONF" || rb_ok=0; fi
-      if [ -f "$bak/tsubasa-peers.toml" ]; then cp -a "$bak/tsubasa-peers.toml" "$TSB_PEERS" || rb_ok=0
+      if [ "$had_peers" = 1 ]; then cp -a "$bak/tsubasa-peers.toml" "$TSB_PEERS" || rb_ok=0
       else rm -f "$TSB_PEERS" || rb_ok=0; fi
-      write_unit || rb_ok=0
+      ( write_unit ) || rb_ok=0
       systemctl restart "$SVC" || rb_ok=0
-      if [ -s "$TSB_STATE" ]; then tsubasa_apply || rb_ok=0
+      if [ -s "$TSB_STATE" ]; then ( tsubasa_apply ) || rb_ok=0
       else systemctl disable --now "$TSB_SVC" >/dev/null 2>&1 || true; fi
       rm -rf "$bak"
       if [ "$rb_ok" = 1 ]; then
@@ -2830,7 +2923,7 @@ show_exits(){
     local p2
     while read -r p2; do
       [ -z "$p2" ] && continue
-      echo "    $p2 <- $(printf '%s\n' "$rows" | awk -F'\t' -v t="$p2" '$2==t{printf "%s ", $1}')"
+      echo "    $p2 <- $(printf '%s\n' "$rows" | awk -F'\t' -v t="$p2" '($2 "")==(t ""){printf "%s ", $1}')"
     done <<< "$shared"
   fi
   info "拿某节点的出口机部署命令：菜单 6；隧道连接情况：菜单 8（自检）"
@@ -2860,7 +2953,7 @@ show_exit_cmd(){
     name=$(printf '%s\n' "$rows" | sed -n "${name#\#}p" | cut -f1)
     [ -n "$name" ] || die "序号超出范围"
   fi
-  local line; line=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$name" '$1==n')
+  local line; line=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$name" '($1 "")==(n "")')
   [ -n "$line" ] || die "节点 $name 不存在"
   local buuid; buuid=$(printf '%s' "$line" | cut -f3)
   [ -n "$buuid" ] || die "节点 $name 没有绑定出口机（配置异常，跑菜单 8 自检）"
@@ -2910,7 +3003,7 @@ del_node(){
     warn "这是最后一个节点：删完后 A 端暂时没有可用节点，入口端口仍保留，之后可以再加节点"
   fi
 
-  local ptag; ptag=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$name" '$1==n{print $2}')
+  local ptag; ptag=$(printf '%s\n' "$rows" | awk -F'\t' -v n="$name" '($1 "")==(n ""){print $2}')
   echo
   warn "将一并删除它的专属出口绑定${ptag:+（$ptag）}"
   warn "对应的出口机会失去连接。它上面的 att-tunnel 需你自己去卸载（否则它会一直重试拨号）"
@@ -2999,21 +3092,60 @@ PY
     die "配置自检不通过（原配置未改动）"
   fi
 
+  # 备份（删除中途失败时整体回滚）
+  local dbak; dbak=$(mktemp -d) || die "无法创建备份目录（原配置未改动）"
+  local d_had_wg=0 d_had_tsb=0 d_had_tsbconf=0 d_had_tsbpeers=0
+  cp -a "$CFG" "$dbak/config.json" || { rm -rf "$dbak"; die "备份 Xray 配置失败，未做任何改动"; }
+  if [ -s "$WG_STATE" ]; then
+    cp -a "$WG_STATE" "$dbak/wg.json" || { rm -rf "$dbak"; die "备份 wg.json 失败，未做任何改动"; }
+    d_had_wg=1
+  fi
+  if [ -s "$TSB_STATE" ]; then
+    cp -a "$TSB_STATE" "$dbak/tsubasa.json" || { rm -rf "$dbak"; die "备份 tsubasa.json 失败，未做任何改动"; }
+    d_had_tsb=1
+  fi
+  if [ -f "$TSB_CONF" ]; then
+    cp -a "$TSB_CONF" "$dbak/tsubasa-server.toml" || { rm -rf "$dbak"; die "备份 tsubasa-server.toml 失败，未做任何改动"; }
+    d_had_tsbconf=1
+  fi
+  if [ -f "$TSB_PEERS" ]; then
+    cp -a "$TSB_PEERS" "$dbak/tsubasa-peers.toml" || { rm -rf "$dbak"; die "备份 tsubasa-peers.toml 失败，未做任何改动"; }
+    d_had_tsbpeers=1
+  fi
+
   # apply_cfg 会先 xray -test 校验，失败自动回滚
   apply_cfg "$tmp"
-  # WireGuard 节点：摘掉它的 peer（syncconf 热更新，不影响别的落地机）
+
+  # 摘掉它专属的出口状态（WireGuard peer / Tsubasa 节点）；失败则把配置、状态和服务都恢复原样
+  local clean_rc=0
   case "$ptag" in
     wgx-*)
       if [ -s "$WG_STATE" ]; then
-        wg_state del "$name"
-        if command -v wg >/dev/null; then wg_apply || warn "WireGuard peer 摘除失败，重跑一次 --del 或 --check"; fi
+        if command -v wg >/dev/null; then
+          ( wg_state del "$name" && wg_apply ) || clean_rc=$?
+        else
+          wg_state del "$name" || clean_rc=$?
+        fi
       fi ;;
     tsb-*)
       if [ -s "$TSB_STATE" ]; then
-        tsubasa_state del "$name"
-        tsubasa_apply || warn "Tsubasa 节点摘除失败，重跑一次 --del 或 --check"
+        ( tsubasa_state del "$name" && tsubasa_apply ) || clean_rc=$?
       fi ;;
   esac
+  if [ "$clean_rc" != 0 ]; then
+    local drb=1
+    cp -a "$dbak/config.json" "$CFG" || drb=0
+    if [ "$d_had_wg" = 1 ]; then cp -a "$dbak/wg.json" "$WG_STATE" || drb=0; fi
+    if [ "$d_had_tsb" = 1 ]; then cp -a "$dbak/tsubasa.json" "$TSB_STATE" || drb=0; fi
+    if [ "$d_had_tsbconf" = 1 ]; then cp -a "$dbak/tsubasa-server.toml" "$TSB_CONF" || drb=0; fi
+    if [ "$d_had_tsbpeers" = 1 ]; then cp -a "$dbak/tsubasa-peers.toml" "$TSB_PEERS" || drb=0; fi
+    systemctl restart "$SVC" || drb=0
+    if [ "$d_had_wg" = 1 ] && command -v wg >/dev/null; then ( wg_apply ) || drb=0; fi
+    if [ "$d_had_tsb" = 1 ] && [ -s "$TSB_STATE" ]; then ( tsubasa_apply ) || drb=0; fi
+    rm -rf "$dbak"
+    if [ "$drb" = 1 ]; then die "删除节点失败，已回滚到变更前（原配置未改动）"; else die "删除节点失败，回滚未完全成功，请跑一次 --check"; fi
+  fi
+  rm -rf "$dbak"
   ok "节点 $name 及其出口绑定已删除（已备份原配置到 $CFG.bak-*）"
   echo
   info "剩下的节点："
@@ -4498,7 +4630,14 @@ class H(http.server.BaseHTTPRequestHandler):
             finally:
                 mut_lock.release()
             if rc != 0:
-                return self.jsend(500, {'error': '脚本返回 %d（配置未改动或已回滚）' % rc, 'output': out})
+                emsg = '脚本返回 %d' % rc
+                if '已回滚' in out:
+                    emsg += '（已回滚，原配置未改动）'
+                elif '回滚' in out:
+                    emsg += '（回滚未完成，见输出）'
+                else:
+                    emsg += '（详见输出）'
+                return self.jsend(500, {'error': emsg, 'output': out})
             return self.jsend(200, {'ok': True, 'output': out})
         return self.send(404, 'Not Found', 'text/plain')
 
@@ -4762,8 +4901,12 @@ upgrade_program(){
     rm -f "$ag"
   fi
   hub_quota_sync || true
-  # 没有显式来源时保留面板原有的 WEB_RAW_URL，避免把固定提交降级回 main
-  if [ "$RAW_EXPLICIT" = 1 ]; then save_web_raw_url; fi
+  # 让面板里生成的出口机命令/升级来源与当前脚本同源（固定提交或 main）
+  save_web_raw_url
+  if [ -f "$STATE/a.env" ]; then
+    sed -i '/^ATT_RAW_URL=/d' "$STATE/a.env"
+    printf 'ATT_RAW_URL=%s\n' "$RAW_URL" >> "$STATE/a.env"
+  fi
   if [ -f "$WEB_ENV" ]; then
     write_web_py
     systemctl restart "$WEB_SVC"
