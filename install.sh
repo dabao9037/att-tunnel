@@ -306,7 +306,7 @@ node_host_of(){
 set_node_host(){
   local name="${1:-}" host="${2:-}"
   [ -n "$name" ] || die "用法：--set-node-host NAME [HOST]（HOST 留空则清除）"
-  list_nodes 2>/dev/null | grep -qxF "$name" || die "节点 $name 不存在"
+  list_nodes 2>/dev/null | grep -qxF -- "$name" || die "节点 $name 不存在"
   python3 - "$HOSTS_FILE" "$name" "$host" <<'PY' || die "写入失败"
 import ipaddress,json,os,re,sys,tempfile
 path,name,host=sys.argv[1],sys.argv[2],sys.argv[3].strip()
@@ -1537,7 +1537,7 @@ ix_genkey(){ openssl rand -base64 32; }
 #   config LISTEN_IP LISTEN_PORT PUBLIC_HOST PUBLIC_PORT（首次需 IXS_KEY）| enable NAME（新节点需 IXS_NODEKEY）
 #   disable NAME | get KEY | nodekey NAME | has NAME | count | names
 ix_state(){
-  ATT_IX_STATE="$IX_STATE" python3 - "$@" <<'PY'
+  ATT_IX_STATE="$IX_STATE" ATT_CFG="${ATT_CFG:-$CFG}" python3 - "$@" <<'PY'
 import base64,json,os,sys
 f=os.environ['ATT_IX_STATE']; a=sys.argv[1:]; act=a[0]; E=os.environ.get
 def b64ok(s):
@@ -1546,8 +1546,18 @@ def b64ok(s):
         return len(b)==32 and base64.b64encode(b).decode()==s
     except Exception:
         return False
+def check(d):
+    if not isinstance(d,dict): raise ValueError('not an object')
+    if not b64ok(d.get('server_key','')): raise ValueError('server_key')
+    if not isinstance(d.get('nodes'),dict): raise ValueError('nodes')
+    for n,v in d['nodes'].items():
+        if not isinstance(v,dict) or not b64ok(v.get('key','')): raise ValueError('node key: %s'%n)
+    for k in ('listen_ip','listen_port','public_host','public_port'):
+        if not d.get(k): raise ValueError(k)
 def load():
-    with open(f) as h: return json.load(h)
+    with open(f) as h: d=json.load(h)
+    check(d)
+    return d
 def save(d):
     tmp='%s.tmp.%d'%(f,os.getpid())
     fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
@@ -1555,50 +1565,80 @@ def save(d):
         json.dump(d,h,indent=1)
         h.flush(); os.fsync(h.fileno())
     os.replace(tmp,f)
-if act=='config':
-    ip,port,host,pp=a[1:5]
-    if os.path.exists(f):
-        d=load()
-    else:
-        k=E('IXS_KEY','')
-        if not b64ok(k): sys.exit('BADKEY')
-        d={'server_key':k,'nodes':{}}
-    d['listen_ip']=ip; d['listen_port']=int(port); d['public_host']=host; d['public_port']=int(pp)
-    save(d)
-elif act=='enable':
-    d=load(); name=a[1]
-    if name not in (d.get('nodes') or {}):
-        k=E('IXS_NODEKEY','')
-        if not b64ok(k): sys.exit('BADKEY')
-        d.setdefault('nodes',{})[name]={'key':k}
+try:
+    if act=='config':
+        ip,port,host,pp=a[1:5]
+        if os.path.exists(f):
+            d=load()
+        else:
+            k=E('IXS_KEY','')
+            if not b64ok(k): sys.exit('BADKEY')
+            d={'server_key':k,'nodes':{}}
+        d['listen_ip']=ip; d['listen_port']=int(port); d['public_host']=host; d['public_port']=int(pp)
         save(d)
-elif act=='disable':
-    d=load(); nodes=d.get('nodes') or {}
-    if a[1] in nodes:
-        nodes.pop(a[1],None); d['nodes']=nodes; save(d)
-elif act=='get':
-    d=load(); v=d.get(a[1])
-    if v is None: sys.exit(1)
-    print(v)
-elif act=='nodekey':
-    d=load(); n=(d.get('nodes') or {}).get(a[1]) or {}
-    if not n.get('key'): sys.exit(1)
-    print(n['key'])
-elif act=='has':
-    d=load(); sys.exit(0 if a[1] in (d.get('nodes') or {}) else 1)
-elif act=='count':
-    d=load(); print(len(d.get('nodes') or {}))
-elif act=='names':
-    d=load(); print('\n'.join(sorted((d.get('nodes') or {}).keys())))
-else:
-    sys.exit('bad action')
+    elif act=='recover':
+        ip,port,host,pp=a[1:5]
+        try: cfg=json.load(open(os.environ['ATT_CFG']))
+        except Exception: sys.exit('CFG_BAD')
+        ib=next((i for i in cfg.get('inbounds',[]) if i.get('tag')=='ix-ss2022'), None)
+        if ib is None: sys.exit('NO_IX_IN_CFG')
+        st=ib.get('settings') or {}
+        sk=st.get('password','')
+        if not b64ok(sk): sys.exit('CFG_KEY_BAD')
+        nodes={}
+        for c in st.get('clients') or []:
+            em=c.get('email',''); k=c.get('password','')
+            if not em or not b64ok(k): sys.exit('CFG_CLIENT_BAD')
+            nodes[em]={'key':k}
+        save({'listen_ip':ip,'listen_port':int(port),'public_host':host,'public_port':int(pp),'server_key':sk,'nodes':nodes})
+    elif act=='enable':
+        d=load(); name=a[1]
+        if name not in d['nodes']:
+            k=E('IXS_NODEKEY','')
+            if not b64ok(k): sys.exit('BADKEY')
+            d['nodes'][name]={'key':k}
+            save(d)
+    elif act=='disable':
+        d=load(); nodes=d['nodes']
+        if a[1] in nodes:
+            nodes.pop(a[1],None); save(d)
+    elif act=='get':
+        d=load(); v=d.get(a[1])
+        if v is None: sys.exit(1)
+        print(v)
+    elif act=='nodekey':
+        d=load(); n=d['nodes'].get(a[1]) or {}
+        if not n.get('key'): sys.exit(1)
+        print(n['key'])
+    elif act=='has':
+        d=load(); sys.exit(0 if a[1] in d['nodes'] else 1)
+    elif act=='count':
+        d=load(); print(len(d['nodes']))
+    elif act=='names':
+        d=load(); print('\n'.join(sorted(d['nodes'].keys())))
+    elif act=='check':
+        load(); sys.exit(0)
+    else:
+        sys.exit('bad action')
+except json.JSONDecodeError:
+    sys.exit('IX_STATE_UNREADABLE')
+except FileNotFoundError:
+    sys.exit('IX_STATE_MISSING')
+except ValueError as e:
+    sys.exit('IX_STATE_INVALID: %s'%e)
 PY
 }
 
 # 把 ix.json 的状态渲染进 Xray 配置（输出 JSON 到 stdout；ATT_CFG 指定输入配置文件）
 ix_cfg_build(){
   ATT_CFG="${ATT_CFG:-$CFG}" ATT_IX="$IX_STATE" ATT_IX_TAG="$IX_TAG" ATT_IX_METHOD="$IX_METHOD" ATT_IX_OUT="$IX_OUT" python3 - <<'PY'
-import json,os,sys
+import base64,json,os,sys
+def b64ok(s):
+    try:
+        b=base64.b64decode(s,validate=True)
+        return len(b)==32 and base64.b64encode(b).decode()==s
+    except Exception:
+        return False
 cfg=json.load(open(os.environ['ATT_CFG']))
 tag=os.environ['ATT_IX_TAG']; method=os.environ['ATT_IX_METHOD']; out=os.environ['ATT_IX_OUT']
 ixpath=os.environ['ATT_IX']
@@ -1607,9 +1647,16 @@ if os.path.exists(ixpath):
         ix=json.load(open(ixpath))
     except Exception as e:
         sys.exit('IX_STATE_UNREADABLE: %s'%e)
-    if (not isinstance(ix,dict) or not ix.get('server_key') or not ix.get('listen_ip')
+    if (not isinstance(ix,dict) or not ix.get('listen_ip')
             or not ix.get('listen_port') or not ix.get('public_host') or not ix.get('public_port')):
         sys.exit('IX_STATE_INVALID')
+    if not b64ok(ix.get('server_key','')):
+        sys.exit('IX_STATE_INVALID: server_key')
+    if not isinstance(ix.get('nodes'),dict):
+        sys.exit('IX_STATE_INVALID: nodes')
+    for _n,_v in ix['nodes'].items():
+        if not isinstance(_v,dict) or not b64ok(_v.get('key','')):
+            sys.exit('IX_STATE_INVALID: node key missing/invalid: %s'%_n)
 else:
     ix=None
 if ix is None and any(ib.get('tag')==tag for ib in cfg.get('inbounds',[])):
@@ -1664,8 +1711,8 @@ _ix_tx_fail(){
   _ix_restore "$bak" "$had" || ok=0
   IX_TX_OK=1
   trap - EXIT
-  rm -rf "$bak"
-  if [ "$ok" = 1 ]; then die "$what $msg"; else die "$what $msg，回滚后服务未起来"; fi
+  if [ "$ok" = 1 ]; then rm -rf "$bak"; die "$what $msg"; fi
+  die "$what $msg，回滚后服务未起来（备份保留在 $bak，可手动恢复）"
 }
 
 # 一次 IX 变更：备份 config/ix → 改 ix.json → 渲染配置 → 校验 → apply；任何失败（包括意外退出）恢复原样
@@ -1730,9 +1777,15 @@ except Exception:
 if not ok: sys.exit(1)
 if not (port.isdigit() and 1<=int(port)<=65535 and pp.isdigit() and 1<=int(pp)<=65535): sys.exit(1)
 PY
-  # 只有监听地址/端口变了才动 Xray 并重启；只改对外地址/端口只更新 ix.json（链接随之变化）
+  local state_ok=0 had_in_cfg=0
+  if [ -f "$IX_STATE" ] && ix_state check >/dev/null 2>&1; then state_ok=1; fi
+  if ATT_CFG="$CFG" python3 -c '
+import json,os,sys
+d=json.load(open(os.environ["ATT_CFG"]))
+sys.exit(0 if any(i.get("tag")=="ix-ss2022" for i in d.get("inbounds",[])) else 1)
+' 2>/dev/null; then had_in_cfg=1; fi
   local old_ip="" old_port="" need_apply=1
-  if [ -s "$IX_STATE" ]; then
+  if [ "$state_ok" = 1 ]; then
     old_ip=$(ix_state get listen_ip 2>/dev/null || true)
     old_port=$(ix_state get listen_port 2>/dev/null || true)
     if [ "$old_ip" = "$ip" ] && [ "$old_port" = "$port" ]; then need_apply=0; fi
@@ -1749,12 +1802,14 @@ sys.exit(0 if any(ib.get("tag")!="ix-ss2022" and ib.get("port")==p for ib in d.g
     ok "IX 专线对外地址已更新：${host}:${pp}（监听 ${ip}:${port} 未变，Xray 无需重启）"
     info "已启用的 ss:// 链接/二维码里的地址会跟着变，客户端需要重新导入链接"
   else
-    local key=""
-    [ -s "$IX_STATE" ] || key=$(ix_genkey)
-    if [ -n "$key" ]; then
-      IXS_KEY="$key" ix_tx "设置 IX 专线入口" ix_state config "$ip" "$port" "$host" "$pp"
-    else
+    if [ "$state_ok" = 1 ]; then
       ix_tx "设置 IX 专线入口" ix_state config "$ip" "$port" "$host" "$pp"
+    elif [ "$had_in_cfg" = 1 ]; then
+      ix_tx "从 Xray 配置恢复 IX 专线入口" ix_state recover "$ip" "$port" "$host" "$pp"
+      warn "ix.json 缺失或损坏：已从现有 Xray 配置恢复服务端密钥与 $(ix_state count 2>/dev/null || echo 0) 个专线用户"
+    else
+      local key; key=$(ix_genkey)
+      IXS_KEY="$key" ix_tx "设置 IX 专线入口" ix_state config "$ip" "$port" "$host" "$pp"
     fi
     ok "IX 专线入口已保存：监听 ${ip}:${port}（客户端用 ${host}:${pp}）"
     open_fw "$port" tcp || true
@@ -1764,16 +1819,34 @@ sys.exit(0 if any(ib.get("tag")!="ix-ss2022" and ib.get("port")==p for ib in d.g
   info "给节点启用：--ix-enable <节点名>（已启用 $(ix_state count 2>/dev/null || echo 0) 个）"
 }
 
+ix_cfg_has_name(){
+  local name="${1:-}"
+  ATT_CFG="${ATT_CFG:-$CFG}" N="$name" python3 -c '
+import json,os
+d=json.load(open(os.environ["ATT_CFG"]))
+ib=next((i for i in d.get("inbounds",[]) if i.get("tag")=="ix-ss2022"), None)
+print(1 if ib and any(c.get("email")==os.environ["N"] for c in (ib.get("settings",{}).get("clients") or [])) else 0)
+' 2>/dev/null || echo 0
+}
+
 ix_enable(){
   need_root
   [ -f "$STATE/a.env" ] || die "只能在 A 端操作"
-  [ -s "$IX_STATE" ] || die "还没有配置 IX 专线入口（先 --ix-set）"
+  [ -f "$IX_STATE" ] || die "还没有配置 IX 专线入口（先 --ix-set）"
+  ix_state check >/dev/null 2>&1 || die "ix.json 不可读或损坏，无法判断/修改专线用户（先 --ix-set 恢复）"
   cfg_lock
   local name="${1:-}"
   [ -n "$name" ] || die "用法：--ix-enable 节点名"
   [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die "节点名不合法"
-  if ! list_nodes 2>/dev/null | grep -qxF "$name"; then die "节点 $name 不存在"; fi
-  if ix_state has "$name" 2>/dev/null; then ok "节点 $name 的 IX 专线已经启用"; return 0; fi
+  if ! list_nodes 2>/dev/null | grep -qxF -- "$name"; then die "节点 $name 不存在"; fi
+  local in_cfg; in_cfg=$(ix_cfg_has_name "$name")
+  if ix_state has "$name" 2>/dev/null; then
+    if [ "$in_cfg" = 1 ]; then ok "节点 $name 的 IX 专线已经启用"; return 0; fi
+    ix_tx "同步 $name 的 IX 专线配置" ix_state enable "$name"
+    ok "节点 $name 的 IX 专线已重新同步到 Xray 配置"
+    info "查看 ss:// 链接：--ix-link $name"
+    return 0
+  fi
   local key; key=$(ix_genkey)
   IXS_NODEKEY="$key" ix_tx "启用 $name 的 IX 专线" ix_state enable "$name"
   ok "已为节点 $name 启用 IX 专线（SS2022，仅 TCP）"
@@ -1783,11 +1856,20 @@ ix_enable(){
 ix_disable(){
   need_root
   [ -f "$STATE/a.env" ] || die "只能在 A 端操作"
-  [ -s "$IX_STATE" ] || die "还没有配置 IX 专线入口"
+  [ -f "$IX_STATE" ] || die "还没有配置 IX 专线入口"
+  ix_state check >/dev/null 2>&1 || die "ix.json 不可读或损坏，无法停用（先 --ix-set 恢复）"
   cfg_lock
   local name="${1:-}"
   [ -n "$name" ] || die "用法：--ix-disable 节点名"
-  if ! ix_state has "$name" 2>/dev/null; then warn "节点 $name 没有启用 IX 专线"; return 0; fi
+  if ! ix_state has "$name" 2>/dev/null; then
+    local in_cfg; in_cfg=$(ix_cfg_has_name "$name")
+    if [ "$in_cfg" = 1 ]; then
+      ix_tx "清理 $name 的 IX 专线残留" ix_state disable "$name"
+      warn "ix.json 里没有 $name，但 Xray 配置里还有它的专线用户，已清理"
+      return 0
+    fi
+    warn "节点 $name 没有启用 IX 专线"; return 0
+  fi
   ix_tx "停用 $name 的 IX 专线" ix_state disable "$name"
   ok "已停用节点 $name 的 IX 专线（旧 VLESS 链接不受影响）"
 }
@@ -1795,7 +1877,8 @@ ix_disable(){
 print_ix_link(){
   local name="${1:-}"
   [ -n "$name" ] || die "用法：--ix-link 节点名"
-  [ -s "$IX_STATE" ] || die "还没有配置 IX 专线入口"
+  [ -f "$IX_STATE" ] || die "还没有配置 IX 专线入口"
+  ix_state check >/dev/null 2>&1 || die "ix.json 不可读或损坏（先 --ix-set 恢复）"
   ix_state has "$name" 2>/dev/null || die "节点 $name 未启用 IX 专线"
   ix_link_for "$name"
 }
@@ -2756,6 +2839,12 @@ if ixibs:
         if o is ib: continue
         if o.get('port')==pg and (str(o.get('listen','')) in ('','0.0.0.0','::') or lis in ('','0.0.0.0','::') or str(o.get('listen',''))==lis):
             err.append('IX 专线入口端口 %s 与入站 %s 冲突'%(pg,o.get('tag')))
+    api_s=str((d.get('api') or {}).get('listen',''))
+    if ':' in api_s:
+        try: api_p=int(api_s.rsplit(':',1)[1])
+        except Exception: api_p=-1
+        if api_p==pg:
+            err.append('IX 专线入口端口 %s 与统计 API 端口冲突（配置校验通不过）'%pg)
 else:
     if any('ix-ss2022' in (r.get('inboundTag') or []) for r in d.get('routing',{}).get('rules',[])):
         err.append('ix-ss2022 入站不存在，但路由里还有引用它的规则')
@@ -2994,7 +3083,7 @@ add_node(){
   # 节点名会拼进 portal 标签和分享链接，限制字符集（网页面板用同一条规则）
   printf '%s' "$name" | grep -qE '^[A-Za-z0-9_-]{1,32}$' \
     || die "名称只能用字母/数字/下划线/连字符，最多 32 位"
-  list_nodes 2>/dev/null | grep -qxF "$name" && die "节点 $name 已存在（原配置未改动）"
+  list_nodes 2>/dev/null | grep -qxF -- "$name" && die "节点 $name 已存在（原配置未改动）"
   # 如果 ix.json 里残留同名记录（删节点时异常中断），先清掉，避免新节点恢复旧 SS 密钥
   if [ -s "$IX_STATE" ] && ix_state has "$name" 2>/dev/null; then
     ix_state disable "$name" >/dev/null 2>&1 || true
@@ -3216,12 +3305,11 @@ PY
       systemctl restart "$SVC" || rb_ok=0
       if [ -s "$TSB_STATE" ]; then ( tsubasa_apply ) || rb_ok=0
       else systemctl disable --now "$TSB_SVC" >/dev/null 2>&1 || true; fi
-      rm -rf "$bak"
       if [ "$rb_ok" = 1 ]; then
+        rm -rf "$bak"
         die "添加 Tsubasa 节点失败，已回滚到变更前（原配置未改动）"
-      else
-        die "添加 Tsubasa 节点失败，回滚未完全成功，请跑一次 --check / 查日志"
       fi
+      die "添加 Tsubasa 节点失败，回滚未完全成功；备份保留在 $bak，请跑一次 --check / 查日志"
     fi
     rm -rf "$bak"
   else
@@ -3352,7 +3440,7 @@ del_node(){
     name="$picked"
   fi
 
-  printf '%s\n' "$names" | grep -qxF "$name" || die "节点 $name 不存在"
+  printf '%s\n' "$names" | grep -qxF -- "$name" || die "节点 $name 不存在"
   # 允许删最后一个节点：主入口保留、clients 为空（xray -test 可通过），之后可再加节点
   if [ "$total" -le 1 ]; then
     warn "这是最后一个节点：删完后 A 端暂时没有可用节点，入口端口仍保留，之后可以再加节点"
@@ -3515,8 +3603,11 @@ PY
     systemctl restart "$SVC" || drb=0
     if [ "$d_had_wg" = 1 ] && command -v wg >/dev/null; then ( wg_apply ) || drb=0; fi
     if [ "$d_had_tsb" = 1 ] && [ -s "$TSB_STATE" ]; then ( tsubasa_apply ) || drb=0; fi
-    rm -rf "$dbak"
-    if [ "$drb" = 1 ]; then die "删除节点失败，已回滚到变更前（原配置未改动）"; else die "删除节点失败，回滚未完全成功，请跑一次 --check"; fi
+    if [ "$drb" = 1 ]; then
+      rm -rf "$dbak"
+      die "删除节点失败，已回滚到变更前（原配置未改动）"
+    fi
+    die "删除节点失败，回滚未完全成功；备份保留在 $dbak，请跑一次 --check"
   fi
   rm -rf "$dbak"
   ok "节点 $name 及其出口绑定已删除（已备份原配置到 $CFG.bak-*）"
@@ -4146,18 +4237,34 @@ def ix_load():
         return None
 
 
+def ix_cfg_emails():
+    """Xray 配置里 ix-ss2022 入站当前真正启用的用户（email=节点名）。"""
+    try:
+        with open(CFG) as f:
+            d = json.load(f)
+        ib = next((i for i in d.get('inbounds', []) if i.get('tag') == 'ix-ss2022'), None)
+        if not ib:
+            return set()
+        return set((c.get('email') or '') for c in (ib.get('settings', {}).get('clients') or []))
+    except Exception:
+        return set()
+
+
 def ix_enabled_names():
-    d = ix_load() or {}
-    return set((d.get('nodes') or {}).keys())
+    return ix_cfg_emails()
 
 
 def ix_public_info():
     d = ix_load()
+    cfg = ix_cfg_emails()
     if not d or not d.get('listen_ip'):
+        if cfg:
+            return {'missing': True, 'nodes': 0, 'cfg_nodes': len(cfg), 'mismatch': True}
         return None
+    st = set((d.get('nodes') or {}).keys())
     return {'listen_ip': d.get('listen_ip', ''), 'listen_port': d.get('listen_port'),
             'public_host': d.get('public_host', ''), 'public_port': d.get('public_port'),
-            'nodes': len(d.get('nodes') or {})}
+            'nodes': len(st), 'cfg_nodes': len(cfg), 'mismatch': st != cfg}
 
 
 def wg_info():
@@ -4757,7 +4864,7 @@ PAGE_MAIN += '''
 function render(d){D=d;busy=d.busy;
 $("ver").textContent="v"+d.version;
 const xs=d.xray_active?'<span class="pill on">xray 运行中</span>':'<span class="pill off">xray 未运行</span>';
-$("hinfo").innerHTML=`<span>A 机 <b class="mono">${esc(d.a_ip)}</b></span><span>反代口 ${esc(d.reverse_port)}</span><span>隧道连接 ${d.tunnels}</span>${d.wg?`<span>WireGuard UDP ${esc(d.wg.port)} · 握手 ${d.wg.up} / ${d.wg.peers}</span>`:""}${d.tsubasa?`<span>Tsubasa UDP ${esc(d.tsubasa.port)} · 节点 ${d.tsubasa.nodes}${d.tsubasa.active?"":" · ⚠ 服务未运行"}</span>`:""}${d.ix?`<span>IX 专线 ${esc(d.ix.listen_ip)}:${esc(d.ix.listen_port)} → ${esc(d.ix.public_host)}:${esc(d.ix.public_port)} · ${d.ix.nodes} 节点</span>`:""}${xs}`;
+$("hinfo").innerHTML=`<span>A 机 <b class="mono">${esc(d.a_ip)}</b></span><span>反代口 ${esc(d.reverse_port)}</span><span>隧道连接 ${d.tunnels}</span>${d.wg?`<span>WireGuard UDP ${esc(d.wg.port)} · 握手 ${d.wg.up} / ${d.wg.peers}</span>`:""}${d.tsubasa?`<span>Tsubasa UDP ${esc(d.tsubasa.port)} · 节点 ${d.tsubasa.nodes}${d.tsubasa.active?"":" · ⚠ 服务未运行"}</span>`:""}${d.ix?('<span>IX 专线 '+(d.ix.missing?'⚠ ix.json 缺失（配置里仍有 '+d.ix.cfg_nodes+' 个用户）':esc(d.ix.listen_ip)+':'+esc(d.ix.listen_port)+' → '+esc(d.ix.public_host)+':'+esc(d.ix.public_port)+' · '+d.ix.nodes+' 节点'+(d.ix.mismatch?' ⚠ 与 Xray 配置不一致':''))+'</span>'):""}${xs}`;
 const e=$("err");if(d.error){e.style.display="block";e.textContent="⚠ 统计异常："+d.error}else e.style.display="none";
 const on=d.nodes.filter(n=>n.online).length,up=d.nodes.reduce((a,n)=>a+n.up,0),dn=d.nodes.reduce((a,n)=>a+n.down,0);
 $("sum").innerHTML=[["节点",d.nodes.length],["在线",on+" / "+d.nodes.length],["总上传",fb(up)],["总下载",fb(dn)],["总流量",fb(up+dn)]].map(x=>`<div class="card"><span class="mut">${x[0]}</span><b>${x[1]}</b></div>`).join("");
