@@ -343,7 +343,7 @@ write_unit(){
   if [ -s "$WG_STATE" ] || grep -q 'wgx-' "$CFG" 2>/dev/null; then
     wg_after=$'\nAfter=wg-quick@attwg.service\nWants=wg-quick@attwg.service'
   fi
-  if [ -s "$TSB_STATE" ] || grep -q 'tsb-' "$CFG" 2>/dev/null; then
+  if grep -q 'tsb-' "$CFG" 2>/dev/null; then
     wg_after="$wg_after"$'\nAfter=att-tsubasa.service\nWants=att-tsubasa.service'
   fi
   cat > "/etc/systemd/system/$SVC.service" <<EOF
@@ -1303,6 +1303,8 @@ elif act=='put':
     save(d)
 elif act=='del':
     d=load(); d['nodes'].pop(a[1],None); save(d)
+elif act=='count':
+    print(len(load()['nodes']))
 elif act=='get':
     d=load()
     if len(a)==2 and a[1]=='mtu': v=d.get('tun_mtu')
@@ -1318,6 +1320,7 @@ elif act=='write':
        'listen = ":%d"'%d['port'],
        'tun = "%s"'%ifn,
        'tun-addr = "%s.1/24"'%d['net'],
+       'tun-mtu = %d'%d.get('tun_mtu',1380),
        'fec = true',
        'peers = "%s"'%peers]
     p=['# att-tunnel 生成，别手改：每个 Tsubasa 节点一个口令、一个隧道 IP', '']
@@ -1337,6 +1340,12 @@ PY
 tsubasa_apply(){
   [ -s "$TSB_STATE" ] || return 0
   ATT_TSB_CONF="$TSB_CONF" ATT_TSB_PEERS="$TSB_PEERS" ATT_TSB_IF="$TSB_IF" tsubasa_state write || die "生成 Tsubasa 配置失败"
+  local cnt; cnt=$(tsubasa_state count 2>/dev/null || echo 0)
+  if [ "${cnt:-0}" = 0 ]; then
+    # 没有 Tsubasa 节点了：把服务停掉（配置留着，下次加节点直接再用）
+    systemctl disable --now "$TSB_SVC" >/dev/null 2>&1 || true
+    return 0
+  fi
   cat > "/etc/systemd/system/$TSB_SVC.service" <<UNIT
 [Unit]
 Description=att-tunnel Tsubasa TUN (server)
@@ -1378,7 +1387,7 @@ tsubasa_server_ensure(){
     [ -n "$port" ] || port=$(free_udp_port)
     [[ "$port" =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "ATT_TSB_PORT 不对：$port"
     [[ "$net" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || die "ATT_TSB_NET 要写成三段，如 10.99.0"
-    [[ "$mtu" =~ ^[0-9]{4}$ ]] || die "ATT_TSB_TUN_MTU 不对：$mtu"
+    [[ "$mtu" =~ ^[0-9]{4}$ ]] && [ "$mtu" -ge 1280 ] && [ "$mtu" -le 1420 ] || die "ATT_TSB_TUN_MTU 不对：$mtu（1280-1420）"
     mkdir -p "$STATE"
     tsubasa_state init "$port" "$net" "$mtu"
     ok "Tsubasa 已初始化：UDP $port，隧道网段 $net.0/24"
@@ -1395,9 +1404,9 @@ print_tsb_cmd(){
   [ -s "$TSB_STATE" ] || die "本机还没有 Tsubasa 节点"
   local ip; ip=$(tsubasa_state get "$name" ip) || die "Tsubasa 里没有节点 $name 的记录（跑菜单 8 自检）"
   local token
-  token=$(printf 'tsb1|%s|%s|%s|%s|%s|%s' "$A_IP" "$(tsubasa_state get port)" "$ip" \
+  token=$(printf 'tsb1|%s|%s|%s|%s|%s|%s|%s' "$A_IP" "$(tsubasa_state get port)" "$ip" \
     "$(tsubasa_state get "$name" xport)" "$(tsubasa_state get "$name" uuid)" \
-    "$(tsubasa_state get "$name" password)" | base64 -w0)
+    "$(tsubasa_state get "$name" password)" "$(tsubasa_state get mtu)" | base64 -w0)
   echo
   echo "${BLD}到这个节点的落地机${name:+（$name，Tsubasa）}上执行：${RST}"
   echo
@@ -1938,13 +1947,15 @@ deploy_tsubasa_b(){
   local token="${1:-}"
   [ -n "$token" ] || die "缺少 token，请用 A 端输出的完整命令"
   [ -f "$STATE/a.env" ] && die "本机是 A 端（入口机），不能同时当落地机"
-  local dec ver aip wport bip xport uuid bpass
+  local dec ver aip wport bip xport uuid bpass bmtu
   dec=$(printf '%s' "$token" | base64 -d 2>/dev/null) || die "token 解析失败"
-  IFS='|' read -r ver aip wport bip xport uuid bpass <<<"$dec"
+  IFS='|' read -r ver aip wport bip xport uuid bpass bmtu <<<"$dec"
   [ "$ver" = tsb1 ] || die "这不是 Tsubasa 出口的 token（VLESS 反向用 --bridge，WireGuard 用 --wg-bridge）"
+  bmtu="${bmtu:-1380}"
   [[ "$aip" =~ ^[A-Za-z0-9.:-]{2,253}$ ]] && [[ "$wport" =~ ^[0-9]{1,5}$ ]] && [[ "$xport" =~ ^[0-9]{1,5}$ ]] \
     && [[ "$bip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && [[ "$uuid" =~ ^[0-9a-fA-F-]{36}$ ]] \
     && [[ "$bpass" =~ ^[0-9a-fA-F]{16,64}$ ]] \
+    && [[ "$bmtu" =~ ^[0-9]{4}$ ]] && [ "$bmtu" -ge 1280 ] && [ "$bmtu" -le 1420 ] \
     || die "token 内容不完整或格式不对"
 
   install_deps; install_xray; tsubasa_install
@@ -1959,6 +1970,7 @@ mode = "client"
 server = "$ep:$wport"
 tun = "$TSB_IF"
 tun-addr = "$bip/24"
+tun-mtu = $bmtu
 fec = true
 password = "$bpass"
 EOF
