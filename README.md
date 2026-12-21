@@ -182,14 +182,17 @@ bash install.sh --add node2      # 非交互指定名称
 
 新加的节点在它的出口机部署完之前不可用，脚本会明确提示。
 
-### 出口方式：VLESS 反向 或 WireGuard（v2.5.0 起，按节点选）
+### 出口方式：VLESS 反向、WireGuard 或 Tsubasa（v2.5.0 起按节点选，v2.6.0 起加 Tsubasa）
 
-加节点时选（菜单 5 会问；非交互用 `ATT_NODE_KIND=reverse|wg`；网页面板「添加节点」里有下拉框）：
+加节点时选（菜单 5 会问；非交互用 `ATT_NODE_KIND=reverse|wg|tsubasa`；网页面板「添加节点」里有下拉框）：
 
 - **VLESS 反向**（默认）：落地机经一条 TCP 长连接拨入 A 的反代口，打印 `--bridge <TOKEN>`。
 - **WireGuard**：落地机用 WireGuard 主动拨 A 的 UDP 口（默认 PersistentKeepalive 15s），落地机照样零公网入站；A 的 Xray 把该节点流量经 WG 隧道送到落地机上只听隧道 IP 的 VLESS 入站，再从落地机出网。打印 `--wg-bridge <TOKEN>`。每个用户连接各走一条 TCP（跑在 UDP 里），线路丢包时不会一条拖慢全部。
+- **Tsubasa**（v2.6.0，实验性）：落地机用 [Tsubasa](https://github.com/AFK-in-RL/tsubasa) 的 `tsubasa-tun` 主动拨 A 的 UDP 口（自带 FEC 前向纠错、多路径、重排序、避开固定长度的丢包），A 的 Xray 把该节点流量经 Tsubasa 的 TUN 送到落地机上只听隧道 IP 的 VLESS 入站，再从落地机出网。打印 `--tsubasa-bridge <TOKEN>`；加/删 Tsubasa 节点不改动 WG/反向的配置。
 
 WireGuard 细节：A 端第一次加 WG 节点时创建接口 `attwg`（随机 UDP 端口，隧道网段 `10.77.0.0/24`，可用 `ATT_WG_PORT` / `ATT_WG_NET` 指定），状态在 `/etc/att-tunnel/wg.json`，`/etc/wireguard/attwg.conf` 由它生成；每个 WG 节点一个 peer、一个 /32 隧道 IP，严格 1:1。加/删 WG 节点用 `wg syncconf` 热更新，不断其它落地机。**A 的云安全组要放行这个 UDP 端口**（所有 WG 节点共用，面板顶部会显示）。WG 默认 MTU 1420，可用 `ATT_WG_MTU`（1280-1420）覆盖；A 端 `fq` 的 `flow_limit` 默认调到 2048，避免单条 WireGuard UDP 流被内核默认的 100 包上限丢包；落地机 keepalive 可用 `ATT_WG_KEEPALIVE`（5-60 秒）覆盖，命令里的 token 会带上这两个值，旧 token 缺字段时自动用默认值。B 的 Xray 通过 systemd `BindsTo` 绑定 `wg-quick@attwg`，WG 接口重启时 Xray 会跟着重启；A 的 Xray 在有 WG 节点时也会等 `attwg` 启动。需要内核支持 WireGuard（5.6+ 自带；OpenVZ/LXC 一般不行，这种机器请用 VLESS 反向）。分享链接、订阅、出口探测、流量统计、SSH 直装和反向节点完全一样。
+
+Tsubasa 细节：A 端第一次加 Tsubasa 节点时安装 `tsubasa-tun`（钉死在 `ATT_TSB_VER`，默认 `300.07`，校验 sha256）并创建 TUN 接口 `att-tun`（随机 UDP 端口，隧道网段默认 `10.99.0.0/24`，可用 `ATT_TSB_PORT` / `ATT_TSB_NET` / `ATT_TSB_TUN_MTU` 指定），状态在 `/etc/att-tunnel/tsubasa.json`，server 配置和每节点口令/IP 的 peers 文件由它生成；B 端 `--tsubasa-bridge <TOKEN>` 安装同一版本并写 `/etc/att-tunnel/tsubasa-client.toml`，Xray 只听在隧道 IP 上。tsubasa 的 `multi` server 是「客户端先发包才学会某个隧道 IP 属于哪个会话」，而 att-tunnel 的流量是 A 发起去 B，所以 B 上带一个 `att-tsubasa-ping.timer`（每 10 秒向 A 的隧道地址发一个小包）把 B 的隧道 IP 注册到 server；会话重连后最多 10 秒恢复。**A 的云安全组要放行这个 UDP 端口**（所有 Tsubasa 节点共用，面板顶部会显示）。Tsubasa 开源版是 **PolyForm Noncommercial** 许可：非商业用途免费，商用需向作者取得授权；二进制和许可证放在 `/usr/local/bin/tsubasa-tun` 与 `/usr/local/share/licenses/att-tunnel/tsubasa/`。分享链接、订阅、出口探测、流量统计、SSH 直装和反向节点完全一样。
 
 ### 看对应关系 / 重新拿出口机命令
 
