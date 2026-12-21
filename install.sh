@@ -6,7 +6,7 @@ set -Eeuo pipefail
 # 下面统一用 sed -n / awk NR 代替 head；再加个 ERR 提示，万一意外退出至少知道是哪一行。
 trap 'rc=$?; echo "[X] 脚本在第 $LINENO 行意外退出 (rc=$rc)" >&2' ERR
 
-VERSION="2.6.0"
+VERSION="2.7.0"
 XRAY_BIN="/usr/local/bin/xray"
 # 独立配置 + 独立 systemd 服务，不碰机器上已有的 xray / 3x-ui / NodeLite
 CFG_DIR="/usr/local/etc/att-tunnel"
@@ -1093,6 +1093,12 @@ TSB_BIN="/usr/local/bin/tsubasa-tun"
 TSB_VER="${ATT_TSB_VER:-300.07}"
 TSB_DROPIN="/etc/systemd/system/$SVC.service.d/10-att-tsubasa.conf"
 TSB_PING="att-tsubasa-ping"
+# IX 专线入口：Shadowsocks 2022（2022-blake3-aes-256-gcm，原生 TCP），每个启用节点一个 user，
+# email=节点名，复用现有 user→出口 路由；未匹配流量送 ix-block（blackhole）拒绝。
+IX_STATE="$STATE/ix.json"
+IX_TAG="ix-ss2022"
+IX_METHOD="2022-blake3-aes-256-gcm"
+IX_OUT="ix-block"
 
 wg_tools(){
   command -v wg >/dev/null && command -v wg-quick >/dev/null && return 0
@@ -1515,6 +1521,247 @@ tsubasa_b_off(){
   systemctl disable --now "$TSB_PING" >/dev/null 2>&1 || true
   rm -f "/etc/systemd/system/$TSB_PING.service" "/etc/systemd/system/$TSB_PING.timer" "$STATE/tsubasa-register.py"
   systemctl daemon-reload >/dev/null 2>&1 || true
+}
+
+# ================= IX 专线入口（Shadowsocks 2022，仅 TCP） =================
+# 专线商做 TCP 四层转发：对外 public_host:public_port -> A 机 listen_ip:listen_port。
+# A 机 Xray 新增 shadowsocks 入站（tag ix-ss2022，2022-blake3-aes-256-gcm，network tcp），
+# 每个启用节点一个 user（email=节点名）→ 复用现有 user→出口 的路由规则；
+# 该入站未匹配到的流量送 ix-block（blackhole）拒绝，绝不从 A 直出。
+# 旧 VLESS+REALITY 入口/链接/订阅不变；专线单独给 ss:// 链接与订阅。仅 TCP（无 UDP）。
+# 状态：/etc/att-tunnel/ix.json（0600）: listen_ip/listen_port/public_host/public_port/server_key/nodes{名:{key}}。
+
+ix_genkey(){ openssl rand -base64 32; }
+
+# A 端 ix.json 读写。密钥一律走环境变量（IXS_*），不进命令行。
+#   config LISTEN_IP LISTEN_PORT PUBLIC_HOST PUBLIC_PORT（首次需 IXS_KEY）| enable NAME（新节点需 IXS_NODEKEY）
+#   disable NAME | get KEY | nodekey NAME | has NAME | count | names
+ix_state(){
+  ATT_IX_STATE="$IX_STATE" python3 - "$@" <<'PY'
+import base64,json,os,sys
+f=os.environ['ATT_IX_STATE']; a=sys.argv[1:]; act=a[0]; E=os.environ.get
+def b64ok(s):
+    try:
+        b=base64.b64decode(s,validate=True)
+        return len(b)==32 and base64.b64encode(b).decode()==s
+    except Exception:
+        return False
+def load():
+    with open(f) as h: return json.load(h)
+def save(d):
+    tmp='%s.tmp.%d'%(f,os.getpid())
+    fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+    with os.fdopen(fd,'w') as h:
+        json.dump(d,h,indent=1)
+        h.flush(); os.fsync(h.fileno())
+    os.replace(tmp,f)
+if act=='config':
+    ip,port,host,pp=a[1:5]
+    if os.path.exists(f):
+        d=load()
+    else:
+        k=E('IXS_KEY','')
+        if not b64ok(k): sys.exit('BADKEY')
+        d={'server_key':k,'nodes':{}}
+    d['listen_ip']=ip; d['listen_port']=int(port); d['public_host']=host; d['public_port']=int(pp)
+    save(d)
+elif act=='enable':
+    d=load(); name=a[1]
+    if name not in (d.get('nodes') or {}):
+        k=E('IXS_NODEKEY','')
+        if not b64ok(k): sys.exit('BADKEY')
+        d.setdefault('nodes',{})[name]={'key':k}
+        save(d)
+elif act=='disable':
+    d=load(); nodes=d.get('nodes') or {}
+    if a[1] in nodes:
+        nodes.pop(a[1],None); d['nodes']=nodes; save(d)
+elif act=='get':
+    d=load(); v=d.get(a[1])
+    if v is None: sys.exit(1)
+    print(v)
+elif act=='nodekey':
+    d=load(); n=(d.get('nodes') or {}).get(a[1]) or {}
+    if not n.get('key'): sys.exit(1)
+    print(n['key'])
+elif act=='has':
+    d=load(); sys.exit(0 if a[1] in (d.get('nodes') or {}) else 1)
+elif act=='count':
+    d=load(); print(len(d.get('nodes') or {}))
+elif act=='names':
+    d=load(); print('\n'.join(sorted((d.get('nodes') or {}).keys())))
+else:
+    sys.exit('bad action')
+PY
+}
+
+# 把 ix.json 的状态渲染进 Xray 配置（输出 JSON 到 stdout；ATT_CFG 指定输入配置文件）
+ix_cfg_build(){
+  ATT_CFG="${ATT_CFG:-$CFG}" ATT_IX="$IX_STATE" ATT_IX_TAG="$IX_TAG" ATT_IX_METHOD="$IX_METHOD" ATT_IX_OUT="$IX_OUT" python3 - <<'PY'
+import json,os,sys
+cfg=json.load(open(os.environ['ATT_CFG']))
+tag=os.environ['ATT_IX_TAG']; method=os.environ['ATT_IX_METHOD']; out=os.environ['ATT_IX_OUT']
+try:
+    ix=json.load(open(os.environ['ATT_IX']))
+except Exception:
+    ix=None
+names=set()
+for ib in cfg.get('inbounds',[]):
+    t=str(ib.get('tag',''))
+    if t=='user-in' or t.startswith('user-in-'):
+        for c in ib.get('settings',{}).get('clients',[]):
+            names.add(c.get('email','node'))
+nodes=(ix or {}).get('nodes') or {}
+active={n:v for n,v in nodes.items() if n in names and (v or {}).get('key')}
+ibs=[ib for ib in cfg.get('inbounds',[]) if ib.get('tag')!=tag]
+rules=[r for r in (cfg.get('routing',{}) or {}).get('rules',[])
+       if tag not in (r.get('inboundTag') or []) and r.get('outboundTag')!=out]
+obs=[o for o in cfg.get('outbounds',[]) if o.get('tag')!=out]
+if active and ix:
+    clients=[{'email':n,'password':nodes[n]['key']} for n in sorted(active)]
+    ibs.append({'tag':tag,'listen':ix.get('listen_ip',''),'port':int(ix.get('listen_port',0)),
+                'protocol':'shadowsocks',
+                'settings':{'method':method,'password':ix.get('server_key',''),'network':'tcp','clients':clients},
+                'streamSettings':{'network':'raw','security':'none'}})
+    obs.append({'tag':out,'protocol':'blackhole'})
+    rules.append({'type':'field','inboundTag':[tag],'outboundTag':out})
+cfg['inbounds']=ibs; cfg['outbounds']=obs
+cfg.setdefault('routing',{})['rules']=rules
+print(json.dumps(cfg,indent=1))
+PY
+}
+
+ix_sync_tmp(){
+  local f="$1" out
+  out=$(mktemp --suffix=.json) || return 1
+  if ATT_CFG="$f" ix_cfg_build > "$out" && [ -s "$out" ]; then mv "$out" "$f"; else rm -f "$out"; return 1; fi
+}
+
+# 回滚到 IX 变更前的状态并重启 Xray（成功返回 0）
+_ix_restore(){
+  local bak="$1" had="$2"
+  if [ -f "$bak/config.json" ]; then cp -a "$bak/config.json" "$CFG" || return 1; fi
+  if [ "$had" = 1 ]; then cp -a "$bak/ix.json" "$IX_STATE" || return 1
+  else rm -f "$IX_STATE" || return 1; fi
+  systemctl restart "$SVC" >/dev/null 2>&1 || return 1
+  systemctl is-active --quiet "$SVC" || return 1
+  return 0
+}
+
+# 一次 IX 变更：备份 config/ix → 改 ix.json → 渲染配置 → 校验 → apply；任何失败恢复原样
+ix_tx(){
+  local what="$1"; shift
+  local bak; bak=$(mktemp -d) || die "无法创建备份目录（原配置未改动）"
+  local had_ix=0
+  cp -a "$CFG" "$bak/config.json" || { rm -rf "$bak"; die "备份 Xray 配置失败，未做任何改动"; }
+  if [ -s "$IX_STATE" ]; then
+    cp -a "$IX_STATE" "$bak/ix.json" || { rm -rf "$bak"; die "备份 ix.json 失败，未做任何改动"; }
+    had_ix=1
+  fi
+  if ! ( "$@" ); then
+    if _ix_restore "$bak" "$had_ix"; then rm -rf "$bak"; die "$what 失败（原配置未改动）"; else rm -rf "$bak"; die "$what 失败，回滚后服务未起来"; fi
+  fi
+  local tmp; tmp=$(mktemp --suffix=.json)
+  if ! ATT_CFG="$CFG" ix_cfg_build > "$tmp" || [ ! -s "$tmp" ]; then
+    rm -f "$tmp"
+    if _ix_restore "$bak" "$had_ix"; then rm -rf "$bak"; die "$what 失败：生成配置失败（原配置未改动）"; else rm -rf "$bak"; die "$what 失败，回滚后服务未起来"; fi
+  fi
+  local vmsg
+  if ! vmsg=$(validate_cfg "$tmp"); then
+    rm -f "$tmp"; echo "$vmsg" | sed 's/^/    /'
+    if _ix_restore "$bak" "$had_ix"; then rm -rf "$bak"; die "$what 失败：配置自检不通过（原配置未改动）"; else rm -rf "$bak"; die "$what 失败，回滚后服务未起来"; fi
+  fi
+  if ! ( apply_cfg "$tmp" ); then
+    rm -f "$tmp"
+    if _ix_restore "$bak" "$had_ix"; then rm -rf "$bak"; die "$what 失败，已回滚（原配置未改动）"; else rm -rf "$bak"; die "$what 失败，回滚后服务未起来"; fi
+  fi
+  rm -rf "$bak"
+}
+
+# 已启用节点 → ss:// SIP002 链接（password = server_key:node_key；userinfo=base64url(method:password)）
+ix_link_for(){
+  [ -s "$IX_STATE" ] || return 1
+  local name="${1:-}" sk ck host pport h ui
+  sk=$(ix_state get server_key) || return 1
+  ck=$(ix_state nodekey "$name") || return 1
+  host=$(ix_state get public_host) || return 1
+  pport=$(ix_state get public_port) || return 1
+  h="$host"; case "$h" in *:*) case "$h" in \[*) ;; *) h="[$h]";; esac;; esac
+  ui=$(printf '%s' "$IX_METHOD:$sk:$ck" | base64 -w0 | tr '+/' '-_' | tr -d '=')
+  printf 'ss://%s@%s:%s#%s\n' "$ui" "$h" "$pport" "$name"
+}
+
+ix_set(){
+  need_root
+  [ -f "$STATE/a.env" ] || die "只能在 A 端配置 IX 专线入口"
+  cfg_lock
+  local ip="${1:-}" port="${2:-}" host="${3:-}" pp="${4:-}"
+  [ -n "$ip" ] && [ -n "$port" ] && [ -n "$host" ] && [ -n "$pp" ] || die "用法：--ix-set 监听IP 监听端口 对外地址 对外端口"
+  python3 - "$ip" "$host" "$port" "$pp" <<'PY' || die "IX 专线参数不对（监听 IP / 地址 / 1-65535 端口）"
+import ipaddress,re,sys
+ip,host,port,pp=sys.argv[1:5]
+try: ipaddress.ip_address(ip)
+except Exception: sys.exit(1)
+if not re.fullmatch(r'[A-Za-z0-9._:-]{2,253}', host): sys.exit(1)
+if not (port.isdigit() and 1<=int(port)<=65535 and pp.isdigit() and 1<=int(pp)<=65535): sys.exit(1)
+PY
+  if ATT_CFG="$CFG" P="$port" python3 -c '
+import json,os,sys
+d=json.load(open(os.environ["ATT_CFG"])); p=int(os.environ["P"])
+sys.exit(0 if any(ib.get("tag")!="ix-ss2022" and ib.get("port")==p for ib in d.get("inbounds",[])) else 1)
+' 2>/dev/null; then die "监听端口 $port 已被其他入站占用"; fi
+  local key=""
+  [ -s "$IX_STATE" ] || key=$(ix_genkey)
+  if [ -n "$key" ]; then
+    IXS_KEY="$key" ix_tx "设置 IX 专线入口" ix_state config "$ip" "$port" "$host" "$pp"
+  else
+    ix_tx "设置 IX 专线入口" ix_state config "$ip" "$port" "$host" "$pp"
+  fi
+  ok "IX 专线入口已保存：${ip}:${port}（客户端用 ${host}:${pp}）"
+  info "给节点启用：--ix-enable <节点名>（已启用 $(ix_state count 2>/dev/null || echo 0) 个）"
+}
+
+ix_enable(){
+  need_root
+  [ -f "$STATE/a.env" ] || die "只能在 A 端操作"
+  [ -s "$IX_STATE" ] || die "还没有配置 IX 专线入口（先 --ix-set）"
+  cfg_lock
+  local name="${1:-}"
+  [ -n "$name" ] || die "用法：--ix-enable 节点名"
+  [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die "节点名不合法"
+  if ! list_nodes 2>/dev/null | grep -qxF "$name"; then die "节点 $name 不存在"; fi
+  if ix_state has "$name" 2>/dev/null; then ok "节点 $name 的 IX 专线已经启用"; return 0; fi
+  local key; key=$(ix_genkey)
+  IXS_NODEKEY="$key" ix_tx "启用 $name 的 IX 专线" ix_state enable "$name"
+  ok "已为节点 $name 启用 IX 专线（SS2022，仅 TCP）"
+  info "查看 ss:// 链接：--ix-link $name"
+}
+
+ix_disable(){
+  need_root
+  [ -f "$STATE/a.env" ] || die "只能在 A 端操作"
+  [ -s "$IX_STATE" ] || die "还没有配置 IX 专线入口"
+  cfg_lock
+  local name="${1:-}"
+  [ -n "$name" ] || die "用法：--ix-disable 节点名"
+  if ! ix_state has "$name" 2>/dev/null; then warn "节点 $name 没有启用 IX 专线"; return 0; fi
+  ix_tx "停用 $name 的 IX 专线" ix_state disable "$name"
+  ok "已停用节点 $name 的 IX 专线（旧 VLESS 链接不受影响）"
+}
+
+print_ix_link(){
+  local name="${1:-}"
+  [ -n "$name" ] || die "用法：--ix-link 节点名"
+  [ -s "$IX_STATE" ] || die "还没有配置 IX 专线入口"
+  ix_state has "$name" 2>/dev/null || die "节点 $name 未启用 IX 专线"
+  ix_link_for "$name"
+}
+
+ix_status_show(){
+  if [ ! -s "$IX_STATE" ]; then echo "IX 专线入口：未配置"; return 0; fi
+  echo "IX 专线入口（SS2022，仅 TCP）：$(ix_state get listen_ip):$(ix_state get listen_port) -> 对外 $(ix_state get public_host):$(ix_state get public_port)"
+  local names; names=$(ix_state names 2>/dev/null || true)
+  if [ -n "$names" ]; then printf '%s\n' "$names" | while IFS= read -r n; do [ -n "$n" ] && echo "  已启用：$n"; done; else echo "  还没有启用任何节点"; fi
 }
 
 # ================= 服务器 A：用户入口 + portal =================
@@ -2415,6 +2662,59 @@ if any(ib.get('tag')=='probe-in' for ib in d.get('inbounds',[])):
         elif node2portal.get(n) and ot!=node2portal[n]:
             err.append('节点 %s 的探测出口(%s)和节点出口(%s)不一致'%(n,ot,node2portal[n]))
 
+# ---- IX 专线入口（Shadowsocks 2022，仅 TCP）----
+ixibs=[ib for ib in d.get('inbounds',[]) if ib.get('tag')=='ix-ss2022']
+if len(ixibs)>1:
+    err.append('IX 专线入口标签重复: ix-ss2022')
+if ixibs:
+    ib=ixibs[0]; st=ib.get('settings') or {}
+    if st.get('method')!='2022-blake3-aes-256-gcm':
+        err.append('IX 专线入口 method 必须是 2022-blake3-aes-256-gcm: %s'%st.get('method'))
+    if st.get('network')!='tcp':
+        err.append('IX 专线入口 network 必须是 tcp')
+    if not st.get('password'):
+        err.append('IX 专线入口缺服务端密钥')
+    ssc=st.get('clients') or []
+    if not ssc:
+        err.append('IX 专线入口没有用户（最后一个用户移除后应删掉整个入站）')
+    seenix=set(); exitused={}
+    for c in ssc:
+        em=c.get('email','')
+        if not em:
+            err.append('IX 专线入口有用户缺 email'); continue
+        if em in seenix:
+            err.append('IX 专线入口用户重复: %s'%em); continue
+        seenix.add(em)
+        if em not in nodes:
+            err.append('IX 专线入口用户 %s 不是现有节点'%em); continue
+        ot=node2portal.get(em)
+        if not ot:
+            err.append('IX 专线入口用户 %s 没有出口绑定'%em); continue
+        if ot in exitused:
+            err.append('IX 专线入口用户 %s 和 %s 共用出口 %s（必须 1:1）'%(em,exitused[ot],ot))
+        exitused[ot]=em
+    outs=[o for o in d.get('outbounds',[]) if o.get('tag')=='ix-block']
+    if not outs or outs[0].get('protocol')!='blackhole':
+        err.append('缺 ix-block blackhole 出站')
+    rl=d.get('routing',{}).get('rules',[])
+    ixidx=[i for i,r in enumerate(rl) if 'ix-ss2022' in (r.get('inboundTag') or [])]
+    nodeidx=[i for i,r in enumerate(rl) if r.get('outboundTag') in exit_tags and 'probe-in' not in (r.get('inboundTag') or [])]
+    if not ixidx:
+        err.append('IX 专线入口缺未匹配流量的拒绝规则（ix-ss2022 -> ix-block）')
+    else:
+        if not any(str(rl[i].get('outboundTag',''))=='ix-block' for i in ixidx):
+            err.append('IX 专线入口的拒绝规则应指向 ix-block')
+        if nodeidx and min(ixidx) < max(nodeidx):
+            err.append('IX 专线入口的拒绝规则必须排在所有节点规则之后')
+    pg=ib.get('port'); lis=str(ib.get('listen',''))
+    for o in d.get('inbounds',[]):
+        if o is ib: continue
+        if o.get('port')==pg and (str(o.get('listen','')) in ('','0.0.0.0','::') or lis in ('','0.0.0.0','::') or str(o.get('listen',''))==lis):
+            err.append('IX 专线入口端口 %s 与入站 %s 冲突'%(pg,o.get('tag')))
+else:
+    if any('ix-ss2022' in (r.get('inboundTag') or []) for r in d.get('routing',{}).get('rules',[])):
+        err.append('ix-ss2022 入站不存在，但路由里还有引用它的规则')
+
 if err:
     for e in err:
         print(e)
@@ -2471,6 +2771,7 @@ PY
   fi
   # 已启用统计时同步 email / 探测账号 / 探测路由（未启用则原样）
   stats_sync "$tmp" 0 || { rm -f "$tmp"; die "统计/探测结构同步失败（原配置未改动）"; }
+  ix_sync_tmp "$tmp" || { rm -f "$tmp"; die "IX 专线配置同步失败（原配置未改动）"; }
   local vmsg
   if ! vmsg=$(validate_cfg "$tmp"); then
     rm -f "$tmp"
@@ -2588,6 +2889,10 @@ show_links(){
     echo
     echo "${CYN}[$n]${RST}$tip"
     echo "$link"
+    if [ -s "$IX_STATE" ] && ix_state has "$n" 2>/dev/null; then
+      local ixlink; ixlink=$(ix_link_for "$n" 2>/dev/null || true)
+      [ -n "$ixlink" ] && echo "$ixlink"
+    fi
   done < <("$XRAY_BIN" -test -config "$CFG" >/dev/null 2>&1 && ATT_CFG="$CFG" python3 - <<'PY'
 import json,os
 d=json.load(open(os.environ['ATT_CFG']))
@@ -2645,6 +2950,10 @@ add_node(){
   printf '%s' "$name" | grep -qE '^[A-Za-z0-9_-]{1,32}$' \
     || die "名称只能用字母/数字/下划线/连字符，最多 32 位"
   list_nodes 2>/dev/null | grep -qxF "$name" && die "节点 $name 已存在（原配置未改动）"
+  # 如果 ix.json 里残留同名记录（删节点时异常中断），先清掉，避免新节点恢复旧 SS 密钥
+  if [ -s "$IX_STATE" ] && ix_state has "$name" 2>/dev/null; then
+    ix_state disable "$name" >/dev/null 2>&1 || true
+  fi
 
   # 出口方式：ATT_NODE_KIND=reverse（VLESS 反向，默认）| wg（WireGuard）| tsubasa（Tsubasa UDP）
   local kind="${ATT_NODE_KIND:-}"
@@ -2811,6 +3120,7 @@ PY
   fi
   # 已启用统计时同步 email / 探测账号 / 探测路由（未启用则原样）
   stats_sync "$tmp" 0 || { rm -f "$tmp"; die "统计/探测结构同步失败（原配置未改动）"; }
+  ix_sync_tmp "$tmp" || { rm -f "$tmp"; die "IX 专线配置同步失败（原配置未改动）"; }
   local vmsg
   if ! vmsg=$(validate_cfg "$tmp"); then
     rm -f "$tmp"; echo "$vmsg" | sed 's/^/    /'
@@ -3086,6 +3396,7 @@ PY
   fi
   # 已启用统计时同步 email / 探测账号 / 探测路由（未启用则原样）
   stats_sync "$tmp" 0 || { rm -f "$tmp"; die "统计/探测结构同步失败（原配置未改动）"; }
+  ix_sync_tmp "$tmp" || { rm -f "$tmp"; die "IX 专线配置同步失败（原配置未改动）"; }
   local vmsg
   if ! vmsg=$(validate_cfg "$tmp"); then
     rm -f "$tmp"; echo "$vmsg" | sed 's/^/    /'
@@ -3146,6 +3457,9 @@ PY
     if [ "$drb" = 1 ]; then die "删除节点失败，已回滚到变更前（原配置未改动）"; else die "删除节点失败，回滚未完全成功，请跑一次 --check"; fi
   fi
   rm -rf "$dbak"
+  if [ -s "$IX_STATE" ] && ix_state has "$name" 2>/dev/null; then
+    ix_state disable "$name" >/dev/null 2>&1 || warn "ix.json 里 $name 的专线记录清理失败，请跑一次 --ix-disable $name"
+  fi
   ok "节点 $name 及其出口绑定已删除（已备份原配置到 $CFG.bak-*）"
   echo
   info "剩下的节点："
@@ -3351,6 +3665,7 @@ SUB_RE = re.compile(r'^[A-Za-z0-9_-]{20,64}$')     # 订阅 token
 SNI_RE = re.compile(r'^[A-Za-z0-9.-]{1,253}$')
 # SSH 直装出口机：主机允许 IPv4 / 域名 / [IPv6]
 SSH_HOST_RE = re.compile(r'^[A-Za-z0-9._\-\[\]:]{3,253}$')
+IX_HOST_RE = re.compile(r'^[A-Za-z0-9._:-]{2,253}$')
 SSH_USER_RE = re.compile(r'^[A-Za-z0-9._-]{1,32}$')
 # 从脚本输出里拆出来的出口机命令片段，写进远程命令前再校一次
 BRIDGE_URL_RE = re.compile(r"^https?://[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]{10,400}$")
@@ -3409,6 +3724,8 @@ def load_state():
                 s['raw'] = {}
             if not isinstance(s.get('subs'), dict):
                 s['subs'] = {}
+            if not isinstance(s.get('subs_ix'), dict):
+                s['subs_ix'] = {}
             state.update(s)
     except Exception:
         pass
@@ -3714,12 +4031,14 @@ def status_json():
     out = []
     with lock:
         hosts = load_node_hosts()
+        ixes = ix_enabled_names()
         for n in c['nodes']:
             r = node_rec(n['name'])
             online = bool(r['probe_ok'] and t - r['probe_ts'] <= PROBE_EVERY + 2 * POLL + 60)
             out.append({'name': n['name'], 'port': n['port'], 'sni': n['sni'], 'exit': n['exit'],
                         'host': hosts.get(n['name'], ''),
                         'kind': n['kind'], 'shared': n['shared'], 'online': online, 'ip': r['ip'], 'ip_ts': r['ip_ts'],
+                        'ix': n['name'] in ixes,
                         'probe_ts': r['probe_ts'], 'probe_err': r['probe_err'],
                         'up': r['up'], 'down': r['down'], 'total': r['up'] + r['down'],
                         'rate_up': r['rate_up'], 'rate_down': r['rate_down'],
@@ -3727,7 +4046,7 @@ def status_json():
                         'src_user': r['cnt_user'], 'src_exit': r['cnt_exit'], 'since': r['since'],
                         'ssh': ssh_view(n['name'])})
         rp = a.get('REVERSE_PORT', '')
-        return {'now': t, 'version': VERSION, 'a_ip': a.get('A_IP', ''), 'wg': wg_info(), 'tsubasa': tsubasa_info(),
+        return {'now': t, 'version': VERSION, 'a_ip': a.get('A_IP', ''), 'wg': wg_info(), 'tsubasa': tsubasa_info(), 'ix': ix_public_info(),
                 'reverse_port': rp, 'tunnels': tunnel_count(int(rp)) if rp.isdigit() else 0,
                 'xray_active': state.get('xray_active', False), 'xray_since': state.get('xray_since', ''),
                 'last_poll': state['last_poll'], 'poll': POLL, 'probe_every': PROBE_EVERY,
@@ -3755,6 +4074,31 @@ def tsubasa_info():
     except Exception:
         pass
     return out
+
+
+IX_STATE = os.environ.get('ATT_IX_STATE', '/etc/att-tunnel/ix.json')
+
+
+def ix_load():
+    try:
+        with open(IX_STATE) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def ix_enabled_names():
+    d = ix_load() or {}
+    return set((d.get('nodes') or {}).keys())
+
+
+def ix_public_info():
+    d = ix_load()
+    if not d or not d.get('listen_ip'):
+        return None
+    return {'listen_ip': d.get('listen_ip', ''), 'listen_port': d.get('listen_port'),
+            'public_host': d.get('public_host', ''), 'public_port': d.get('public_port'),
+            'nodes': len(d.get('nodes') or {})}
 
 
 def wg_info():
@@ -3838,14 +4182,49 @@ def sub_node(tok):
     return hit if hit and hit in node_names() else None
 
 
+def ix_sub_token(name):
+    """IX 专线订阅 token（与旧订阅分开）。"""
+    with lock:
+        subs = state.setdefault('subs_ix', {})
+        t = subs.get(name)
+        if t:
+            return t
+        t = subs[name] = secrets.token_urlsafe(24)
+    safe_save()
+    return t
+
+
+def ix_sub_node(tok):
+    """按 IX 专线订阅 token 找节点；找不到、节点已删或未启用专线返回 None。"""
+    if not SUB_RE.match(tok or ''):
+        return None
+    with lock:
+        items = list((state.get('subs_ix') or {}).items())
+    hit = None
+    for n, t in items:
+        if hmac.compare_digest(str(t).encode(), tok.encode()):
+            hit = n
+    if not hit or hit not in node_names():
+        return None
+    return hit if hit in ix_enabled_names() else None
+
+
 def node_link(name):
-    """按需取分享链接 + 出口机命令 + 订阅 token。"""
+    """按需取分享链接 + 出口机命令 + 订阅 token；启用 IX 专线的节点附带 ss:// 与专线订阅。"""
     link = node_vless(name)
     rc, out = run_script(['--exit-cmd', name], timeout=30)
     cmd = next((l.strip() for l in out.splitlines() if ('--bridge ' in l or '--wg-bridge ' in l or '--tsubasa-bridge ' in l)), '')
     if rc != 0 or not cmd:
         raise RuntimeError(out or '取出口机命令失败')
-    return {'name': name, 'link': link, 'exit_cmd': cmd, 'sub_token': sub_token(name)}
+    res = {'name': name, 'link': link, 'exit_cmd': cmd, 'sub_token': sub_token(name)}
+    if name in ix_enabled_names():
+        rc2, out2 = run_script(['--ix-link', name], timeout=30)
+        ss = next((l.strip() for l in out2.splitlines() if l.strip().startswith('ss://')), '')
+        if rc2 != 0 or not ss:
+            raise RuntimeError(out2 or '取 IX 专线链接失败')
+        res['ix_link'] = ss
+        res['ix_sub_token'] = ix_sub_token(name)
+    return res
 
 
 def after_change(name=None):
@@ -3857,6 +4236,9 @@ def after_change(name=None):
         subs = state.setdefault('subs', {})
         for k in [k for k in subs if k not in keep]:
             del subs[k]          # 删节点：订阅链接一起作废
+        subs_ix = state.setdefault('subs_ix', {})
+        for k in [k for k in subs_ix if k not in keep]:
+            del subs_ix[k]
     poll_stats()
     if name and name in keep:
         threading.Thread(target=probe_all, kwargs={'only': name}, daemon=True).start()
@@ -4253,7 +4635,7 @@ pre.out{max-height:220px;overflow:auto;background:var(--bg);padding:10px;border-
 </style></head><body><div class="wrap">
 <header class="card"><div><h1>🛰️ att-tunnel 面板 <span class="mut" style="font-size:13px;font-weight:400" id="ver"></span></h1>
 <div class="hinfo mut" id="hinfo">加载中…</div></div>
-<div class="acts"><button class="btn p" id="bAdd" type="button" hidden>＋ 添加节点</button>
+<div class="acts"><button class="btn" id="bIx" type="button" hidden>IX 专线</button><button class="btn p" id="bAdd" type="button" hidden>＋ 添加节点</button>
 <button class="btn" id="bProbe" type="button">立即探测</button><button class="btn" id="bRef" type="button">刷新</button>
 <form method="post" action="{P}/logout" style="margin:0"><input type="hidden" name="csrf" value="{C}"><button class="btn" type="submit">退出</button></form></div></header>
 <div class="card alert" id="err" role="alert"></div>
@@ -4284,6 +4666,13 @@ PAGE_MAIN += '''
 </div>
 <p class="mut" style="font-size:13px">添加会重启 att-tunnel，已有连接断开几秒。失败会自动回滚。</p></div>
 <div class="df"><button class="btn" type="button" data-close>取消</button><button class="btn p" type="submit" id="aGo">添加</button></div></form></dialog>
+<dialog id="dIx" aria-labelledby="dIxH"><form id="fIx" method="dialog"><div class="dh" id="dIxH">IX 专线入口（Shadowsocks 2022，仅 TCP）</div><div class="db">
+<p class="mut" style="font-size:13px;margin:0 0 6px">专线商的 TCP 转发规则要指向下面的监听地址；对外地址/端口是写进 ss:// 链接的。该入口只承载 TCP。</p>
+<label for="ixIp">监听 IP（A 机本地地址）</label><input id="ixIp" required placeholder="192.0.2.10" autocomplete="off">
+<div class="row"><div><label for="ixPort">监听端口</label><input id="ixPort" required inputmode="numeric" pattern="[0-9]{1,5}"></div><div><label for="ixPubPort">对外端口</label><input id="ixPubPort" required inputmode="numeric" pattern="[0-9]{1,5}"></div></div>
+<label for="ixHost">对外地址（客户端连接的域名或 IP）</label><input id="ixHost" required placeholder="ix.example.com" autocomplete="off">
+<p class="mut" style="font-size:13px">保存会重启 att-tunnel（断几秒）。保存后用节点卡片上的「启用 IX 专线」开关给节点单独启用。</p></div>
+<div class="df"><button class="btn" type="button" data-close>取消</button><button class="btn p" type="submit" id="ixGo">保存</button></div></form></dialog>
 <dialog id="dRes" aria-labelledby="dResH"><div class="dh" id="dResH">节点信息</div><div class="db" id="resB"></div>
 <div class="df"><button class="btn p" type="button" data-close>关闭</button></div></dialog>
 <dialog id="dDel" aria-labelledby="dDelH"><form id="fDel" method="dialog"><div class="dh" id="dDelH">删除节点</div><div class="db">
@@ -4309,7 +4698,7 @@ PAGE_MAIN += '''
 function render(d){D=d;busy=d.busy;
 $("ver").textContent="v"+d.version;
 const xs=d.xray_active?'<span class="pill on">xray 运行中</span>':'<span class="pill off">xray 未运行</span>';
-$("hinfo").innerHTML=`<span>A 机 <b class="mono">${esc(d.a_ip)}</b></span><span>反代口 ${esc(d.reverse_port)}</span><span>隧道连接 ${d.tunnels}</span>${d.wg?`<span>WireGuard UDP ${esc(d.wg.port)} · 握手 ${d.wg.up} / ${d.wg.peers}</span>`:""}${d.tsubasa?`<span>Tsubasa UDP ${esc(d.tsubasa.port)} · 节点 ${d.tsubasa.nodes}${d.tsubasa.active?"":" · ⚠ 服务未运行"}</span>`:""}${xs}`;
+$("hinfo").innerHTML=`<span>A 机 <b class="mono">${esc(d.a_ip)}</b></span><span>反代口 ${esc(d.reverse_port)}</span><span>隧道连接 ${d.tunnels}</span>${d.wg?`<span>WireGuard UDP ${esc(d.wg.port)} · 握手 ${d.wg.up} / ${d.wg.peers}</span>`:""}${d.tsubasa?`<span>Tsubasa UDP ${esc(d.tsubasa.port)} · 节点 ${d.tsubasa.nodes}${d.tsubasa.active?"":" · ⚠ 服务未运行"}</span>`:""}${d.ix?`<span>IX 专线 ${esc(d.ix.listen_ip)}:${esc(d.ix.listen_port)} → ${esc(d.ix.public_host)}:${esc(d.ix.public_port)} · ${d.ix.nodes} 节点</span>`:""}${xs}`;
 const e=$("err");if(d.error){e.style.display="block";e.textContent="⚠ 统计异常："+d.error}else e.style.display="none";
 const on=d.nodes.filter(n=>n.online).length,up=d.nodes.reduce((a,n)=>a+n.up,0),dn=d.nodes.reduce((a,n)=>a+n.down,0);
 $("sum").innerHTML=[["节点",d.nodes.length],["在线",on+" / "+d.nodes.length],["总上传",fb(up)],["总下载",fb(dn)],["总流量",fb(up+dn)]].map(x=>`<div class="card"><span class="mut">${x[0]}</span><b>${x[1]}</b></div>`).join("");
@@ -4320,7 +4709,7 @@ $("list").innerHTML=d.nodes.map(n=>{const st=n.online?'<span class="pill on">在
 return`<section class="card node"><h2><span>${esc(n.name)}</span>${st}</h2><dl class="kv">
 <dt>出口 IP</dt><dd class="mono">${esc(n.ip||"—")}</dd><dt>最后探测</dt><dd>${ago(n.probe_ts)}${n.ip_ts&&!n.online?" · 上次在线 "+ago(n.ip_ts):""}</dd>
 <dt>对外地址</dt><dd class="mono">${esc(n.host||d.a_ip||"—")}${n.host?' <span class="pill w">仅显示</span>':""}</dd>
-<dt>入口</dt><dd>${esc(n.port)} · ${esc(n.sni)}</dd><dt>出口绑定</dt><dd>${esc(n.exit||"未绑定")}${n.exit?(n.kind=="wg"?" · WireGuard":(n.kind=="tsubasa"?" · Tsubasa":" · VLESS 反向")):""}${n.shared?" ⚠ 共用":""}</dd></dl>
+<dt>入口</dt><dd>${esc(n.port)} · ${esc(n.sni)}</dd><dt>出口绑定</dt><dd>${esc(n.exit||"未绑定")}${n.exit?(n.kind=="wg"?" · WireGuard":(n.kind=="tsubasa"?" · Tsubasa":" · VLESS 反向")):""}${n.shared?" ⚠ 共用":""}</dd><dt>IX 专线</dt><dd>${n.ix?'已启用 · SS2022（仅 TCP）':'未启用'}</dd></dl>
 ${(!n.online&&n.probe_err)?`<div class="err" style="font-size:13px">${esc(n.probe_err)}</div>`:""}
 ${n.ssh&&!n.ssh.done?`<div style="margin-top:8px"><div class="barw"><div class="bar" style="width:${n.ssh.pct||3}%"></div></div><div class="mut" style="font-size:12px"><span class="spin"></span>SSH 装出口机 · ${esc(n.ssh.state)} · ${n.ssh.elapsed}s</div></div>`:""}
 ${n.ssh&&n.ssh.done&&n.ssh.rc!==0?`<div class="err" style="font-size:13px">SSH 装出口机失败（rc=${n.ssh.rc}）：点「查看链接 / 出口命令」看日志，或手动跑命令。</div>`:""}
@@ -4331,23 +4720,27 @@ ${n.ssh&&n.ssh.done&&n.ssh.rc!==0?`<div class="err" style="font-size:13px">SSH �
 <button class="btn s" data-a="host" data-n="${esc(n.name)}" type="button">改对外地址</button>
 <button class="btn s" data-a="probe" data-n="${esc(n.name)}" type="button">探测</button>
 <button class="btn s" data-a="reset" data-n="${esc(n.name)}" type="button">清零</button>
-${d.manage?`<button class="btn s d" data-a="del" data-n="${esc(n.name)}" type="button">删除</button>`:""}</div></section>`}).join("")||'<div class="card empty mut">还没有节点</div>';
-$("bAdd").hidden=!d.manage;$("bAdd").disabled=busy}
+${d.manage?`<button class="btn s" data-a="${n.ix?'ixoff':'ixon'}" data-n="${esc(n.name)}" type="button">${n.ix?'停用 IX 专线':'启用 IX 专线'}</button>`:""}${d.manage?`<button class="btn s d" data-a="del" data-n="${esc(n.name)}" type="button">删除</button>`:""}</div></section>`}).join("")||'<div class="card empty mut">还没有节点</div>';
+$("bAdd").hidden=!d.manage;$("bAdd").disabled=busy;$("bIx").hidden=!d.manage;$("bIx").disabled=busy}
 async function load(){try{const r=await fetch(P+"/api/status",{cache:"no-store"});if(r.status==401){location.href=P+"/";return}render(await r.json())}catch(e){toast("加载失败："+e.message,"bad")}}
 function cp(t,b){(navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(()=>toast("已复制","ok"),()=>{const a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();try{document.execCommand("copy");toast("已复制","ok")}catch(e){toast("复制失败，请手动选择","bad")}a.remove()})}
 function qrPng(t){const q=qrcodegen.QrCode.encodeText(t,qrcodegen.QrCode.Ecc.MEDIUM),b=4,z=8,n=(q.size+2*b)*z,c=document.createElement("canvas");c.width=c.height=n;
 const g=c.getContext("2d");g.fillStyle="#fff";g.fillRect(0,0,n,n);g.fillStyle="#000";for(let y=0;y<q.size;y++)for(let x=0;x<q.size;x++)if(q.getModule(x,y))g.fillRect((x+b)*z,(y+b)*z,z,z);return c.toDataURL("image/png")}
 function qrFig(id,cap,file){return`<figure><img id="${id}" alt="${esc(cap)}"><figcaption>${esc(cap)} · <a id="${id}d" href="#" download="${esc(file)}">下载图片</a></figcaption></figure>`}
 function qrSet(id,t){try{const u=qrPng(t);$(id).src=u;$(id+"d").href=u}catch(e){$(id).replaceWith(Object.assign(document.createElement("p"),{className:"err",textContent:"生成二维码失败："+e.message}))}}
-function showRes(j,title){sshPollGen++;$("dResH").textContent=title;const nm=j.name||"node",ok=String(j.link||"").startsWith("vless://"),su=j.sub_token?location.origin+P+"/sub/"+encodeURIComponent(j.sub_token):"";
+function showRes(j,title){sshPollGen++;$("dResH").textContent=title;const nm=j.name||"node",ok=String(j.link||"").startsWith("vless://"),su=j.sub_token?location.origin+P+"/sub/"+encodeURIComponent(j.sub_token):"",ix=j.ix_link||"",ixsu=j.ix_sub_token?location.origin+P+"/ixsub/"+encodeURIComponent(j.ix_sub_token):"";
 $("resB").innerHTML=`<label>节点链接（导入后核对 flow=xtls-rprx-vision）</label><div class="copy"><span class="mono" id="rL"></span><button class="btn s" type="button" id="cL">复制</button></div>
 ${su?`<label>订阅链接（客户端里「添加订阅 / 从 URL 导入」）</label><div class="copy"><span class="mono" id="rS"></span><button class="btn s" type="button" id="cS">复制</button></div>`:""}
-${ok?`<div class="qrs">${qrFig("qL","节点链接二维码",nm+"-节点.png")}${su?qrFig("qS","订阅链接二维码",nm+"-订阅.png"):""}</div>`:""}
+${ix?`<label>IX 专线链接（Shadowsocks 2022，仅 TCP；密码为 服务端密钥:节点密钥）</label><div class="copy"><span class="mono" id="rX"></span><button class="btn s" type="button" id="cX">复制</button></div>`:""}
+${ixsu?`<label>IX 专线订阅（专线专用；旧订阅不变）</label><div class="copy"><span class="mono" id="rY"></span><button class="btn s" type="button" id="cY">复制</button></div>`:""}
+${(ok||ix)?`<div class="qrs">${ok?qrFig("qL","节点链接二维码",nm+"-节点.png"):""}${ok&&su?qrFig("qS","订阅链接二维码",nm+"-订阅.png"):""}${ix?qrFig("qX","IX 专线二维码",nm+"-IX.png"):""}${ixsu?qrFig("qY","IX 专线订阅二维码",nm+"-IX订阅.png"):""}</div>`:""}
 <label>到这个节点的出口机（B）上执行</label><div class="copy"><span class="mono" id="rC"></span><button class="btn s" type="button" id="cC">复制</button></div>
 <p class="err" style="font-size:13px">链接、二维码和命令都含密钥，只在自己设备间使用。</p>`;$("rL").textContent=j.link;$("rC").textContent=j.exit_cmd;
 $("cL").onclick=()=>cp(j.link);$("cC").onclick=()=>cp(j.exit_cmd);
 if(su){$("rS").textContent=su;$("cS").onclick=()=>cp(su)}
 if(ok){qrSet("qL",j.link);if(su)qrSet("qS",su)}
+if(ix){$("rX").textContent=ix;$("cX").onclick=()=>cp(ix);qrSet("qX",ix)}
+if(ixsu){$("rY").textContent=ixsu;$("cY").onclick=()=>cp(ixsu);qrSet("qY",ixsu)}
 if(j.ssh_job){const d=document.createElement("div");d.id="sshBox";
   d.innerHTML='<label>SSH 直装出口机 '+esc(j.ssh_target||"")+'</label>'
     +'<div class="sshrow"><span class="spin" id="sshSpin"'+(j.ssh_done?' style="display:none"':'')+'></span><b id="sshState">'+esc(j.ssh_state||"正在连接…")+'</b><span class="mut" id="sshTime" style="font-size:12px"></span></div>'
@@ -4392,6 +4785,7 @@ if(v===null)return;b.disabled=true;await post("/api/node-host",{node:n,host:v.tr
 toast(v.trim()?"对外地址已改为 "+v.trim():"已恢复默认地址","ok");load()}
 else if(a=="probe"){b.disabled=true;b.textContent="探测中…";await post("/api/probe",{node:n});toast("已探测 "+n,"ok");load()}
 else if(a=="reset"){if(!confirm("把节点 "+n+" 的累计流量清零？"))return;await post("/api/reset",{node:n});toast("已清零","ok");load()}
+else if(a=="ixon"||a=="ixoff"){const on=a=="ixon";if(!confirm((on?"启用":"停用")+"节点 "+n+" 的 IX 专线？会重启 att-tunnel（断几秒）。"))return;b.disabled=true;await post("/api/ix-node",{node:n,action:on?"enable":"disable"});toast((on?"已启用 ":"已停用 ")+n+" 的 IX 专线","ok");load()}
 else if(a=="del"){$("delN").textContent=n;$("delIn").value="";$("delGo").disabled=true;$("fDel").dataset.n=n;$("dDel").showModal();$("delIn").focus()}}
 catch(x){fail(x.message,x.out)}finally{b.disabled=false}});
 $("delIn").oninput=()=>{$("delGo").disabled=$("delIn").value!==$("fDel").dataset.n};
@@ -4403,6 +4797,13 @@ $("aSni").onchange=()=>{$("aCustW").hidden=$("aSni").value!="__c"};
 $("aSshHost").oninput=()=>{$("aSshW").hidden=!$("aSshHost").value.trim()};
 const KH={reverse:"落地机主动拨入转发机的反代口（TCP），落地机零入站。",wg:"落地机用 WireGuard 主动拨入转发机（UDP，落地机零入站）。转发机安全组要放行 WireGuard 的 UDP 端口（首个 WG 节点建好后显示在顶部）。",tsubasa:"落地机用 Tsubasa 主动拨入转发机（UDP，自带纠错；多路径当前未启用）。转发机安全组要放行 Tsubasa 的 UDP 端口（首个 Tsubasa 节点建好后显示在顶部）。"};
 $("aKind").onchange=()=>{$("aKindH").textContent=KH[$("aKind").value]||""};
+$("bIx").onclick=()=>{const x=(D&&D.ix)||{};$("ixIp").value=x.listen_ip||"";$("ixPort").value=x.listen_port||"";$("ixHost").value=x.public_host||"";$("ixPubPort").value=x.public_port||"";$("ixGo").disabled=false;$("dIx").showModal()};
+$("fIx").onsubmit=async ev=>{ev.preventDefault();const ip=$("ixIp").value.trim(),port=$("ixPort").value.trim(),host=$("ixHost").value.trim(),pp=$("ixPubPort").value.trim();
+if(!ip||!host){toast("地址不能为空","bad");return}
+if(!(/^[0-9]+$/.test(port)&&+port>=1&&+port<=65535)||!(/^[0-9]+$/.test(pp)&&+pp>=1&&+pp<=65535)){toast("端口必须是 1-65535","bad");return}
+$("ixGo").disabled=true;
+try{await post("/api/ix-set",{listen_ip:ip,listen_port:port,public_host:host,public_port:pp});$("dIx").close();toast("IX 专线入口已保存","ok");load()}
+catch(x){fail("保存失败："+x.message,x.out)}finally{$("ixGo").disabled=false}};
 $("bAdd").onclick=()=>{const m=D&&D.nodes[0];$("defPort").textContent=m?m.port:"";$("defSni").textContent=m?m.sni:"";$("fAdd").reset();$("aKindH").textContent=KH.reverse;$("aCustW").hidden=true;$("aSshW").hidden=true;$("aSshUser").value="root";$("aSshPort").value="22";$("dAdd").showModal();$("aName").focus()};
 $("fAdd").onsubmit=async ev=>{ev.preventDefault();const name=$("aName").value.trim(),port=$("aPort").value.trim();let sni=$("aSni").value;if(sni=="__c")sni=$("aCust").value.trim();
 if(!/^[A-Za-z0-9_-]{1,32}$/.test(name)){toast("节点名只能用字母/数字/下划线/连字符，最多 32 位","bad");return}
@@ -4515,6 +4916,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(404, 'Not Found', 'text/plain')
         if r.startswith('/sub/'):
             return self.do_sub(r[5:])
+        if r.startswith('/ixsub/'):
+            return self.do_ixsub(r[7:])
         sid, s = self.session()
         if r == '/':
             if not s:
@@ -4542,6 +4945,22 @@ class H(http.server.BaseHTTPRequestHandler):
         body = base64.b64encode((link + '\n').encode()).decode()
         return self.send(200, body, 'text/plain; charset=utf-8',
                          [('Content-Disposition', 'inline; filename="%s.txt"' % n),
+                          ('Profile-Update-Interval', '24')])
+
+    def do_ixsub(self, tok):
+        """IX 专线订阅（免登录，靠 token）：返回 base64(ss:// 链接)。"""
+        n = ix_sub_node(tok)
+        if not n:
+            time.sleep(0.3)
+            return self.send(404, 'Not Found', 'text/plain')
+        rc, out = run_script(['--ix-link', n], timeout=30)
+        link = next((l.strip() for l in out.splitlines() if l.strip().startswith('ss://')), '')
+        if rc != 0 or not link:
+            log('IX 订阅取链接失败:', n)
+            return self.send(503, '暂时取不到链接，请稍后再试', 'text/plain; charset=utf-8')
+        body = base64.b64encode((link + '\n').encode()).decode()
+        return self.send(200, body, 'text/plain; charset=utf-8',
+                         [('Content-Disposition', 'inline; filename="%s-ix.txt"' % n),
                           ('Profile-Update-Interval', '24')])
 
     def do_POST(self):
@@ -4605,6 +5024,10 @@ class H(http.server.BaseHTTPRequestHandler):
                                     'output': '\n'.join(j.get('log') or [])})
         if r in ('/api/link', '/api/add', '/api/del') and not os.path.isfile(SCRIPT):
             return self.jsend(501, {'error': '面板未开启节点管理：请在 A 机重跑一次 --web'})
+        if r == '/api/ix-set':
+            return self.do_ix_set(f)
+        if r == '/api/ix-node':
+            return self.do_ix_node(f)
         if r == '/api/node-host':
             return self.do_node_host(f)
         if r == '/api/link':
@@ -4640,6 +5063,49 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.jsend(500, {'error': emsg, 'output': out})
             return self.jsend(200, {'ok': True, 'output': out})
         return self.send(404, 'Not Found', 'text/plain')
+
+    def do_ix_set(self, f):
+        if not os.path.isfile(SCRIPT):
+            return self.jsend(501, {'error': '面板未开启节点管理：请在 A 机重跑一次 --web'})
+        ip = (f.get('listen_ip') or '').strip()
+        port = (f.get('listen_port') or '').strip()
+        host = (f.get('public_host') or '').strip()
+        pport = (f.get('public_port') or '').strip()
+        if not (ip and host and port.isdigit() and 1 <= int(port) <= 65535
+                and pport.isdigit() and 1 <= int(pport) <= 65535):
+            return self.jsend(400, {'error': '参数不完整或端口不对'})
+        if not IX_HOST_RE.match(host):
+            return self.jsend(400, {'error': '对外地址格式不对'})
+        if not mut_lock.acquire(blocking=False):
+            return self.jsend(409, {'error': '另一个操作正在进行，请稍后'})
+        try:
+            rc, out = run_script(['--ix-set', ip, port, host, pport], timeout=120)
+            after_change()
+        finally:
+            mut_lock.release()
+        if rc != 0:
+            return self.jsend(500, {'error': '保存 IX 专线入口失败（见输出）', 'output': out})
+        return self.jsend(200, {'ok': True, 'output': out})
+
+    def do_ix_node(self, f):
+        if not os.path.isfile(SCRIPT):
+            return self.jsend(501, {'error': '面板未开启节点管理：请在 A 机重跑一次 --web'})
+        node = (f.get('node') or '').strip()
+        action = (f.get('action') or '').strip()
+        if node not in node_names():
+            return self.jsend(404, {'error': '节点不存在'})
+        if action not in ('enable', 'disable'):
+            return self.jsend(400, {'error': 'action 只能是 enable 或 disable'})
+        if not mut_lock.acquire(blocking=False):
+            return self.jsend(409, {'error': '另一个操作正在进行，请稍后'})
+        try:
+            rc, out = run_script(['--ix-enable' if action == 'enable' else '--ix-disable', node], timeout=120)
+            after_change()
+        finally:
+            mut_lock.release()
+        if rc != 0:
+            return self.jsend(500, {'error': '操作失败（见输出）', 'output': out})
+        return self.jsend(200, {'ok': True, 'output': out})
 
     def do_node_host(self, f):
         name = (f.get('node') or '').strip()
@@ -5110,6 +5576,12 @@ selfcheck(){
         fi
       fi
     fi
+    if [ -s "$IX_STATE" ]; then
+      local ixn; ixn=$(ix_state count 2>/dev/null || echo 0)
+      echo
+      ok "IX 专线入口（SS2022，仅 TCP）：$(ix_state get listen_ip):$(ix_state get listen_port) → 对外 $(ix_state get public_host):$(ix_state get public_port)，启用 $ixn 个节点"
+      if [ "${ixn:-0}" = 0 ]; then warn "还没有节点启用 IX 专线（没有 ix-ss2022 入站）"; fi
+    fi
     local r2; r2=$(sysctl -n net.ipv4.tcp_retries2 2>/dev/null)
     [ "$r2" = 8 ] && ok "tcp_retries2=8（僵死隧道回收，直播不误杀）" || warn "tcp_retries2=$r2，建议为 8"
     check_bbr
@@ -5300,6 +5772,11 @@ case "${1:-}" in
   --bridge)   need_root; deploy_b "${2:-}" ;;
   --wg-bridge) need_root; deploy_wg_b "${2:-}" ;;
   --tsubasa-bridge) need_root; deploy_tsubasa_b "${2:-}" ;;
+  --ix-set)     need_root; ix_set "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
+  --ix-enable)  need_root; ix_enable "${2:-}" ;;
+  --ix-disable) need_root; ix_disable "${2:-}" ;;
+  --ix-link)    print_ix_link "${2:-}" ;;
+  --ix-status)  ix_status_show ;;
   --server-a) deploy_a; svcb_enable ;;
   --check)    selfcheck ;;
   --tune)     tune_only ;;
@@ -5325,5 +5802,5 @@ case "${1:-}" in
   --dns-status)  svcb_status ;;
   --version)  echo "att-tunnel v$VERSION" ;;
   "")         menu ;;
-  *)          die "未知参数: $1（可用：--server-a | --bridge TOKEN | --wg-bridge TOKEN | --tsubasa-bridge TOKEN | --check | --tune | --links | --list | --add NAME | --del NAME | --exit-cmd NAME | --refresh-ip | --set-node-host NAME [HOST] | --link NAME | --migrate | --enable-stats | --upgrade | --web | --web-off | --web-info）" ;;
+  *)          die "未知参数: $1（可用：--server-a | --bridge TOKEN | --wg-bridge TOKEN | --tsubasa-bridge TOKEN | --check | --tune | --links | --list | --add NAME | --del NAME | --exit-cmd NAME | --refresh-ip | --set-node-host NAME [HOST] | --link NAME | --migrate | --enable-stats | --upgrade | --web | --web-off | --web-info | --ix-set IP PORT HOST PPORT | --ix-enable NAME | --ix-disable NAME | --ix-link NAME | --ix-status）" ;;
 esac

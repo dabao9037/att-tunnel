@@ -194,6 +194,22 @@ WireGuard 细节：A 端第一次加 WG 节点时创建接口 `attwg`（随机 U
 
 Tsubasa 细节：A 端第一次加 Tsubasa 节点时安装 `tsubasa-tun`（钉死在 `ATT_TSB_VER`，默认 `300.07`，校验 sha256）并创建 TUN 接口 `att-tun`（随机 UDP 端口，隧道网段默认 `10.99.0.0/24`，可用 `ATT_TSB_PORT` / `ATT_TSB_NET` / `ATT_TSB_TUN_MTU`（1280-1420，默认 1380）指定），状态在 `/etc/att-tunnel/tsubasa.json`，server 配置和每节点口令/IP 的 peers 文件由它生成；B 端 `--tsubasa-bridge <TOKEN>` 安装同一版本并写 `/etc/att-tunnel/tsubasa-client.toml`，Xray 只听在隧道 IP 上。tsubasa 的 `multi` server 是「客户端先发包才学会某个隧道 IP 属于哪个会话」，而 att-tunnel 的流量是 A 发起去 B，所以 B 上有一个常驻小服务 `att-tsubasa-ping.service`（绑定本机隧道 IP 作源地址，每 4 秒向 A 的隧道地址发一个 UDP/9 小包）把 B 的隧道 IP 注册到 server；会话重连后最多 4 秒恢复。**A 的云安全组要放行这个 UDP 端口**（所有 Tsubasa 节点共用，面板顶部会显示）。最多 64 个 Tsubasa 节点（`tsubasa-tun` 的 peers 上限；到 64 后加节点会报错，不会动已有的）。A 端 `att-tun` 有 iptables 入站隔离（只放 ESTABLISHED/RELATED、到 A 隧道地址的 UDP/9 注册包与 ICMP echo），B 不能借隧道访问 A 的本地服务。B 端部署完成时会各报一次“隧道接口已建”和“能 ping 通 A 隧道地址”（真探测）。注意：加/删任一 Tsubasa 节点都会重启 `att-tsubasa` 服务（tsubasa-tun 没有热加载 peers 的机制），**所有 Tsubasa 节点会断连约 10–20 秒**；直播或业务高峰时别加删节点。Tsubasa 开源版是 **PolyForm Noncommercial** 许可：非商业用途免费，商用需向作者取得授权；二进制和许可证放在 `/usr/local/bin/tsubasa-tun` 与 `/usr/local/share/licenses/att-tunnel/tsubasa/`。分享链接、订阅、出口探测、流量统计、SSH 直装和反向节点完全一样。
 
+### IX 专线入口（Shadowsocks 2022，仅 TCP，v2.7.0 起）
+
+给已有的节点加一条"不过墙"的专线入口：专线商把 `对外地址:对外端口` 的 TCP 四层透传到 A 机的 `监听IP:监听端口`，A 机的 Xray 增加一个 `shadowsocks` 入站（tag `ix-ss2022`，`2022-blake3-aes-256-gcm`，原生 TCP），每个启用的节点在专线入口上有一个独立密钥的用户（email = 节点名），直接复用现有的 `user → 出口` 路由；未匹配到节点的流量由 `ix-block`（blackhole）拒绝，不会从 A 直出。旧的 `vless://` 入口、链接和订阅**不变**；专线单独提供 `ss://` 链接和专线订阅。仅 TCP，UDP/QUIC 不走这个入口。
+
+```bash
+bash install.sh --ix-set 192.0.2.10 31000 ix.example.com 31001   # 监听IP 监听端口 对外地址 对外端口（首次生成服务端密钥）
+bash install.sh --ix-enable LA01     # 为节点启用（生成该节点独立密钥）
+bash install.sh --ix-disable LA01    # 停用（只删这个 SS 用户；旧 VLESS 链接不变）
+bash install.sh --ix-link LA01       # 输出该节点的 ss:// 链接（SIP002，密码 = 服务端密钥:节点密钥）
+bash install.sh --ix-status          # 查看配置与已启用节点
+```
+
+网页面板：顶部「IX 专线」按钮配置监听地址/端口与对外地址/端口；节点卡片上有「启用 IX 专线 / 停用 IX 专线」；「查看链接 / 出口命令」里对已启用的节点会多出 `ss://` 链接、专线订阅、二维码（旧的 vless 链接/订阅/二维码仍在）。专线订阅端点 `/ixsub/<token>`，与旧 `/sub/<token>` 分开。
+
+细节：配置在 `/etc/att-tunnel/ix.json`（0600），服务端密钥只生成一次并保持不变；每个节点启用时单独生成 32 字节密钥（`openssl rand -base64 32`）；最后一个用户停用后整个 `ix-ss2022` 入站、拒绝规则和 `ix-block` 出站会被删掉（Xray 的 shadowsocks 入站在 clients 为空时会进入单用户模式，必须删掉）。`validate_cfg` 会检查每个 SS 用户都有对应节点且出口 1:1、拒绝规则在所有节点规则之后、端口不与其他入站冲突。增删/启停都备份 `config.json` 和 `ix.json`，`xray -test` 通过才 apply，失败自动回滚。专线商若限制代理用途/加密流量，需按合同确认。
+
 ### 看对应关系 / 重新拿出口机命令
 
 ```bash
